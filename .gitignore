@@ -1,0 +1,26 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Local data / vector store / uploads
+data/
+!data/.gitkeep
+
+# Phoenix / traces
+*.db
+.phoenix/
+
+# Evaluation artifacts
+evaluation/results/
+evaluation_report.md
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

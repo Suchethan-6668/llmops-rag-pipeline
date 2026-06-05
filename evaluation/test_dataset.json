@@ -1,0 +1,31 @@
+{
+  "description": "Seed evaluation set for the LLMOps RAG pipeline. Each item is sent to the FastAPI /query endpoint; the returned answer + retrieved contexts are scored with Ragas (Faithfulness, Answer Relevance). For meaningful scores, index a document about the Transformer architecture / 'Attention Is All You Need' before running. Adapt the questions/ground_truths to match your own corpus.",
+  "topic": "Transformer architecture ('Attention Is All You Need')",
+  "samples": [
+    {
+      "id": 1,
+      "question": "What architecture did the 'Attention Is All You Need' paper introduce?",
+      "ground_truth": "The paper introduced the Transformer, a neural network architecture based entirely on attention mechanisms, dispensing with recurrence and convolutions."
+    },
+    {
+      "id": 2,
+      "question": "What is the purpose of multi-head attention in the Transformer?",
+      "ground_truth": "Multi-head attention lets the model jointly attend to information from different representation subspaces at different positions, capturing diverse relationships in parallel."
+    },
+    {
+      "id": 3,
+      "question": "Why does the Transformer use positional encodings?",
+      "ground_truth": "Because the model contains no recurrence or convolution, positional encodings are added to the input embeddings to inject information about the relative or absolute position of tokens in the sequence."
+    },
+    {
+      "id": 4,
+      "question": "What are the two sub-layers in each Transformer encoder layer?",
+      "ground_truth": "Each encoder layer has a multi-head self-attention sub-layer and a position-wise fully connected feed-forward network, each wrapped with a residual connection and layer normalization."
+    },
+    {
+      "id": 5,
+      "question": "What scaling factor is applied inside scaled dot-product attention?",
+      "ground_truth": "The dot products of queries and keys are scaled by 1 over the square root of the key dimension (d_k) before applying the softmax, to counteract large magnitudes that push softmax into low-gradient regions."
+    }
+  ]
+}

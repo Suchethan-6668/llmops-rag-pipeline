@@ -1,0 +1,40 @@
+# ---- Backend: API layer ----
+fastapi
+uvicorn[standard]
+python-multipart
+
+# ---- Frontend: UI layer ----
+streamlit
+requests
+
+# ---- RAG Orchestration (LlamaIndex + Google GenAI) ----
+llama-index
+llama-index-llms-gemini
+llama-index-embeddings-gemini
+
+# ---- Vector Store ----
+chromadb
+llama-index-vector-stores-chroma
+
+# ---- Document parsing (PDF text extraction) ----
+# Required for reliable PDF text extraction. Without a PDF backend installed,
+# SimpleDirectoryReader falls back to reading raw bytes -> garbled "text".
+llama-index-readers-file
+pymupdf
+pypdf
+
+# ---- Observability / Tracing (Arize Phoenix + OpenInference) ----
+arize-phoenix
+arize-phoenix-otel
+openinference-instrumentation-llama-index
+
+# ---- Evaluation ----
+ragas
+datasets
+# Ragas needs an LLM judge + embeddings; we reuse Gemini via the LangChain bridge
+langchain-google-genai
+
+# ---- Utilities ----
+python-dotenv
+pydantic
+pydantic-settings
