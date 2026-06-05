@@ -399,7 +399,9 @@ class RAGEngine:
                 time.sleep(settings.embed_batch_delay)
 
     # -- querying ----------------------------------------------------------
-    def query(self, question: str, top_k: int = 4) -> Dict[str, Any]:
+    def query(
+        self, question: str, top_k: int | None = None
+    ) -> Dict[str, Any]:
         """Run a retrieval-augmented query and return answer + source contexts.
 
         Returns a structured dict so callers (FastAPI, Ragas) can use whichever
@@ -423,7 +425,10 @@ class RAGEngine:
                 }
 
             assert self._index is not None
-            query_engine = self._index.as_query_engine(similarity_top_k=top_k)
+            effective_top_k = top_k if top_k is not None else settings.top_k_retrieval
+            query_engine = self._index.as_query_engine(
+                similarity_top_k=effective_top_k
+            )
             # Retrieval embeds the query and generation calls the LLM -- both can
             # hit 429s, so guard the whole call with the same backoff policy.
             response = _retry_with_backoff(

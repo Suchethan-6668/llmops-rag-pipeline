@@ -40,9 +40,9 @@ except Exception:  # noqa: BLE001 - allow standalone execution
     import os
 
     BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
-    JUDGE_LLM_MODEL = os.getenv("LLM_MODEL", "models/gemini-1.5-flash")
-    JUDGE_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "models/text-embedding-004")
-    GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
+    JUDGE_LLM_MODEL = os.getenv("LLM_MODEL", "models/gemini-2.5-flash")
+    JUDGE_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
+    GOOGLE_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
 
 logger = logging.getLogger("llmops.eval")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")

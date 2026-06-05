@@ -23,6 +23,57 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 # Load environment variables from ``<project_root>/.env`` exactly once on import.
 load_dotenv(PROJECT_ROOT / ".env")
 
+
+def _normalize_model_id(model_name: str) -> str:
+    """Ensure Gemini model IDs include the ``models/`` prefix when needed."""
+    cleaned = model_name.strip()
+    if not cleaned:
+        return cleaned
+    if cleaned.startswith("models/"):
+        return cleaned
+    return f"models/{cleaned}"
+
+
+def _resolve_env_aliases() -> None:
+    """Map alternate env var names (from sibling projects) onto canonical keys."""
+    # API key: GEMINI_API_KEY (AQ.* express keys) or GOOGLE_API_KEY
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
+    if api_key:
+        os.environ["GOOGLE_API_KEY"] = api_key
+        os.environ["GEMINI_API_KEY"] = api_key
+
+    # Model aliases
+    if os.getenv("MODEL_NAME") and not os.getenv("LLM_MODEL"):
+        os.environ["LLM_MODEL"] = _normalize_model_id(os.getenv("MODEL_NAME", ""))
+    elif os.getenv("LLM_MODEL"):
+        os.environ["LLM_MODEL"] = _normalize_model_id(os.getenv("LLM_MODEL", ""))
+
+    if os.getenv("EMBEDDING_MODEL_NAME") and not os.getenv("EMBEDDING_MODEL"):
+        os.environ["EMBEDDING_MODEL"] = _normalize_model_id(
+            os.getenv("EMBEDDING_MODEL_NAME", "")
+        )
+    elif os.getenv("EMBEDDING_MODEL"):
+        os.environ["EMBEDDING_MODEL"] = _normalize_model_id(
+            os.getenv("EMBEDDING_MODEL", "")
+        )
+
+    # Path aliases
+    if os.getenv("UPLOAD_DIRECTORY") and not os.getenv("UPLOAD_DIR"):
+        os.environ["UPLOAD_DIR"] = os.getenv("UPLOAD_DIRECTORY", "")
+    if os.getenv("CHROMA_DB_PATH") and not os.getenv("CHROMA_DIR"):
+        os.environ["CHROMA_DIR"] = os.getenv("CHROMA_DB_PATH", "")
+    if os.getenv("CHROMA_COLLECTION_NAME") and not os.getenv("CHROMA_COLLECTION"):
+        os.environ["CHROMA_COLLECTION"] = os.getenv("CHROMA_COLLECTION_NAME", "")
+
+    # Keep Phoenix data inside the project tree by default.
+    os.environ.setdefault(
+        "PHOENIX_WORKING_DIR",
+        str((PROJECT_ROOT / "data" / "phoenix").resolve()),
+    )
+
+
+_resolve_env_aliases()
+
 try:
     # Pydantic v2 style settings management.
     from pydantic import Field
@@ -62,9 +113,10 @@ if _PYDANTIC_AVAILABLE:
             default="models/gemini-embedding-001", alias="EMBEDDING_MODEL"
         )
 
-        # --- Chunking -----------------------------------------------------
+        # --- Chunking / retrieval -----------------------------------------
         chunk_size: int = Field(default=512, alias="CHUNK_SIZE")
         chunk_overlap: int = Field(default=50, alias="CHUNK_OVERLAP")
+        top_k_retrieval: int = Field(default=4, alias="TOP_K_RETRIEVAL")
 
         # --- Embedding throughput / rate-limit handling -------------------
         # How many chunks to embed per batch (fewer API calls = less RPM pressure).
@@ -132,11 +184,15 @@ if _PYDANTIC_AVAILABLE:
 
         def validate_credentials(self) -> None:
             """Raise a clear error if the Gemini API key is missing/placeholder."""
-            placeholder = "your-google-gemini-api-key-here"
-            if not self.google_api_key or self.google_api_key == placeholder:
+            placeholders = {
+                "your-google-gemini-api-key-here",
+                "your_gemini_api_key_here",
+            }
+            if not self.google_api_key or self.google_api_key in placeholders:
                 raise RuntimeError(
-                    "GOOGLE_API_KEY is not set. Copy .env.example to .env and add "
-                    "a valid Google Gemini API key before starting the backend."
+                    "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set. Copy "
+                    ".env.example to .env and add a valid Google Gemini API key "
+                    "before starting the backend."
                 )
 
 else:  # pragma: no cover - fallback path when pydantic-settings is unavailable
@@ -152,6 +208,7 @@ else:  # pragma: no cover - fallback path when pydantic-settings is unavailable
             )
             self.chunk_size: int = int(os.getenv("CHUNK_SIZE", "512"))
             self.chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "50"))
+            self.top_k_retrieval: int = int(os.getenv("TOP_K_RETRIEVAL", "4"))
             self.embed_batch_size: int = int(os.getenv("EMBED_BATCH_SIZE", "16"))
             self.embed_batch_delay: float = float(
                 os.getenv("EMBED_BATCH_DELAY", "1.0")
@@ -204,11 +261,15 @@ else:  # pragma: no cover - fallback path when pydantic-settings is unavailable
                 path.mkdir(parents=True, exist_ok=True)
 
         def validate_credentials(self) -> None:
-            placeholder = "your-google-gemini-api-key-here"
-            if not self.google_api_key or self.google_api_key == placeholder:
+            placeholders = {
+                "your-google-gemini-api-key-here",
+                "your_gemini_api_key_here",
+            }
+            if not self.google_api_key or self.google_api_key in placeholders:
                 raise RuntimeError(
-                    "GOOGLE_API_KEY is not set. Copy .env.example to .env and add "
-                    "a valid Google Gemini API key before starting the backend."
+                    "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set. Copy "
+                    ".env.example to .env and add a valid Google Gemini API key "
+                    "before starting the backend."
                 )
 
 

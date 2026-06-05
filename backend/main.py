@@ -69,7 +69,12 @@ class QueryRequest(BaseModel):
     """JSON body for the /query endpoint."""
 
     question: str = Field(..., min_length=1, description="The user's question.")
-    top_k: int = Field(default=4, ge=1, le=20, description="Retriever top-k.")
+    top_k: int = Field(
+        default=settings.top_k_retrieval,
+        ge=1,
+        le=50,
+        description="Retriever top-k.",
+    )
 
 
 class QueryResponse(BaseModel):

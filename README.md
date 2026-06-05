@@ -65,16 +65,15 @@ pip install -r requirements.txt
 
 # Configure secrets
 cp .env.example .env
-# then edit .env and set GOOGLE_API_KEY to a real key from
+# then edit .env and set GEMINI_API_KEY (or GOOGLE_API_KEY) from
 # https://aistudio.google.com/app/apikey
 ```
 
-> **Note on the Gemini integration:** this project uses the
-> `llama-index-llms-gemini` / `llama-index-embeddings-gemini` packages with the
-> `models/gemini-1.5-flash` and `models/text-embedding-004` models. If your
-> installed LlamaIndex version has moved to the newer
-> `llama-index-llms-google-genai` package, swap the two `_build_*` helpers in
-> `backend/rag_engine.py` accordingly — the rest of the pipeline is unchanged.
+> **Env compatibility:** `backend/config.py` accepts both naming conventions —
+> `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `MODEL_NAME` / `LLM_MODEL`,
+> `EMBEDDING_MODEL_NAME` / `EMBEDDING_MODEL`, `UPLOAD_DIRECTORY` / `UPLOAD_DIR`,
+> etc. Default models are `models/gemini-2.5-flash` and
+> `models/gemini-embedding-001`.
 
 ## 2. Launch (the exact execution script)
 
