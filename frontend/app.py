@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import requests
 import streamlit as st
@@ -61,25 +62,85 @@ def list_documents() -> List[Dict[str, Any]]:
         return []
 
 
-def upload_document(file: Any) -> Tuple[bool, str]:
-    """Send an uploaded file to the backend /upload endpoint."""
+def delete_document(file_name: str) -> Tuple[bool, str]:
+    """Delete an indexed document via DELETE /documents/{file_name}."""
     try:
-        files = {"file": (file.name, file.getvalue(), file.type or "application/octet-stream")}
-        resp = requests.post(
-            f"{BACKEND_URL}/upload", files=files, timeout=UPLOAD_TIMEOUT
+        resp = requests.delete(
+            f"{BACKEND_URL}/documents/{quote(file_name, safe='')}",
+            timeout=30,
         )
         resp.raise_for_status()
         data = resp.json()
         return True, (
-            f"Indexed **{data.get('filename')}** "
-            f"(+{data.get('chunks_added')} chunks, "
-            f"{data.get('total_chunks')} total)."
+            f"Deleted **{data.get('file_name')}** "
+            f"(-{data.get('chunks_removed', 0)} chunks)."
         )
     except requests.HTTPError as exc:
-        detail = _extract_detail(exc.response)
-        return False, f"Upload failed: {detail}"
+        return False, f"Delete failed: {_extract_detail(exc.response)}"
     except Exception as exc:  # noqa: BLE001
-        return False, f"Upload failed: {exc}"
+        return False, f"Delete failed: {exc}"
+
+
+def _post_upload(
+    name: str,
+    content: bytes,
+    content_type: Optional[str],
+    force: bool = False,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """POST a document to /upload. Returns (ok, message, raw_response_data)."""
+    try:
+        files = {"file": (name, content, content_type or "application/octet-stream")}
+        resp = requests.post(
+            f"{BACKEND_URL}/upload",
+            files=files,
+            data={"force": str(force).lower()},
+            timeout=UPLOAD_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        status = data.get("status", "indexed")
+        duplicate_of = data.get("duplicate_of") or []
+
+        if status == "unchanged":
+            msg = (
+                f"**{name}** is already indexed and unchanged — "
+                "skipped re-embedding."
+            )
+        elif status == "reindexed":
+            msg = (
+                f"Updated **{name}** "
+                f"(replaced {data.get('chunks_removed', 0)} old chunks with "
+                f"{data.get('chunks_added')}, {data.get('total_chunks')} total)."
+            )
+        elif status == "duplicate":
+            msg = f"**{name}** has duplicate content — awaiting confirmation."
+        else:
+            msg = (
+                f"Indexed **{name}** "
+                f"(+{data.get('chunks_added')} chunks, "
+                f"{data.get('total_chunks')} total)."
+            )
+
+        if status != "duplicate" and duplicate_of:
+            msg += (
+                "\n\n⚠️ Same content is already indexed as: "
+                + ", ".join(f"`{d}`" for d in duplicate_of)
+                + "."
+            )
+        return True, msg, data
+    except requests.HTTPError as exc:
+        return False, f"Upload failed: {_extract_detail(exc.response)}", {}
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Upload failed: {exc}", {}
+
+
+def upload_document(
+    file: Any, force: bool = False
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Send a Streamlit uploaded file to the backend /upload endpoint."""
+    return _post_upload(
+        file.name, file.getvalue(), getattr(file, "type", None), force
+    )
 
 
 def ask_question(question: str) -> Tuple[str, List[str]]:
@@ -152,10 +213,22 @@ with st.sidebar:
             if documents:
                 st.caption(f"All indexed documents ({len(documents)} total):")
                 for doc in documents:
-                    st.markdown(
-                        f"- `{doc.get('file_name', 'unknown')}` "
-                        f"({doc.get('chunks', 0)} chunks)"
-                    )
+                    fname = doc.get("file_name", "unknown")
+                    info_col, del_col = st.columns([5, 1])
+                    with info_col:
+                        st.markdown(f"`{fname}` ({doc.get('chunks', 0)} chunks)")
+                    with del_col:
+                        if st.button(
+                            "🗑️",
+                            key=f"del_{fname}",
+                            help=f"Delete {fname}",
+                            use_container_width=True,
+                        ):
+                            with st.spinner(f"Deleting {fname}..."):
+                                ok, msg = delete_document(fname)
+                            (st.success if ok else st.error)(msg)
+                            if ok:
+                                st.rerun()
             else:
                 st.caption("No documents indexed yet.")
 
@@ -187,9 +260,46 @@ with st.sidebar:
     if uploaded is not None:
         if st.button("Index document", use_container_width=True, disabled=not backend_up):
             with st.spinner(f"Indexing {uploaded.name}..."):
-                ok, msg = upload_document(uploaded)
-            (st.success if ok else st.error)(msg)
-            if ok:
+                ok, msg, data = upload_document(uploaded)
+            if ok and data.get("status") == "duplicate":
+                # Hold for the user's decision instead of indexing a redundant copy.
+                st.session_state.pending_dup = {
+                    "name": uploaded.name,
+                    "bytes": uploaded.getvalue(),
+                    "type": getattr(uploaded, "type", None),
+                    "duplicate_of": data.get("duplicate_of", []),
+                }
+                st.rerun()
+            else:
+                (st.success if ok else st.error)(msg)
+                if ok:
+                    st.rerun()
+
+    # Duplicate-content confirmation prompt (same bytes as an existing document).
+    pending = st.session_state.get("pending_dup")
+    if pending:
+        dups = ", ".join(f"`{d}`" for d in pending.get("duplicate_of", []))
+        st.warning(
+            f"**{pending['name']}** has the same content as already-indexed "
+            f"{dups}. Index this duplicate anyway?"
+        )
+        yes_col, no_col = st.columns(2)
+        with yes_col:
+            if st.button("Index anyway", use_container_width=True, key="dup_confirm"):
+                with st.spinner(f"Indexing {pending['name']}..."):
+                    ok, msg, _ = _post_upload(
+                        pending["name"],
+                        pending["bytes"],
+                        pending.get("type"),
+                        force=True,
+                    )
+                st.session_state.pop("pending_dup", None)
+                (st.success if ok else st.error)(msg)
+                st.rerun()
+        with no_col:
+            if st.button("Cancel", use_container_width=True, key="dup_cancel"):
+                st.session_state.pop("pending_dup", None)
+                st.info("Cancelled — duplicate was not indexed.")
                 st.rerun()
 
     st.divider()

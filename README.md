@@ -21,7 +21,7 @@ A completely **decoupled, enterprise-grade Retrieval-Augmented Generation (RAG)*
 │   ├── config.py         # env + path configuration (single source of truth)
 │   ├── instrumentation.py# Arize Phoenix / OpenInference tracing bootstrap
 │   ├── rag_engine.py     # LlamaIndex chunking, indexing, querying
-│   └── main.py           # FastAPI app: /upload and /query
+│   └── main.py           # FastAPI app: /upload, /query, /documents (list/delete)
 ├── frontend/
 │   └── app.py            # Streamlit dashboard
 └── evaluation/
@@ -133,9 +133,28 @@ and writes a Markdown report to `evaluation/results/evaluation_report_<ts>.md`.
 
 ## Endpoints
 
-| Method | Path         | Body / Form              | Description                                      |
-| ------ | ------------ | ------------------------ | ------------------------------------------------ |
-| GET    | `/health`    | —                        | Liveness + index status                          |
-| GET    | `/documents` | —                        | List all indexed documents (all sessions)        |
-| POST   | `/upload`    | multipart `file`         | Save + index a document into Chroma              |
-| POST   | `/query`     | `{ "question": "..." }`  | RAG answer + retrieved contexts                  |
+| Method | Path                      | Body / Form              | Description                                      |
+| ------ | ------------------------- | ------------------------ | ------------------------------------------------ |
+| GET    | `/health`                 | —                        | Liveness + index status                          |
+| GET    | `/documents`              | —                        | List all indexed documents (all sessions)        |
+| DELETE | `/documents/{file_name}`  | —                        | Remove a document from the index + disk          |
+| POST   | `/upload`                 | multipart `file` (+ optional `force`) | Save + index a document. Content-hashed dedup (see below). |
+| POST   | `/query`                  | `{ "question": "..." }`  | RAG answer + retrieved contexts                  |
+
+### Upload deduplication
+
+`/upload` fingerprints every file with a SHA-256 content hash (stored in each
+chunk's metadata) so re-uploads are handled intelligently instead of stacking
+duplicate vectors. The response `status` tells you what happened:
+
+| Situation | `status` | Behavior |
+| --------- | -------- | -------- |
+| Same name, **identical content** | `unchanged` | Skipped — no re-embedding (saves Gemini quota) |
+| Same name, **edited content** | `reindexed` | Old chunks dropped, new ones indexed (clean replace) |
+| **New name, identical content** | `duplicate` | **Held — not indexed.** Returns `duplicate_of` so the client can ask the user |
+| Brand-new document | `indexed` | Indexed normally |
+
+To index a held duplicate anyway, re-send the request with the form field
+`force=true`. In the Streamlit UI this is surfaced as an **"Index anyway / Cancel"**
+prompt. The `duplicate_of` array lists any existing documents that share the same
+content.

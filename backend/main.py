@@ -7,6 +7,7 @@ Endpoints
 GET  /            -> service banner
 GET  /health      -> liveness + index status (used by the Streamlit sidebar)
 GET  /documents   -> list every document indexed into Chroma (all sessions)
+DELETE /documents/{file_name} -> remove a document from the index + disk
 POST /upload      -> multipart file upload; saves + indexes a document
 POST /query       -> JSON body { "question": "..." }; returns a structured answer
 
@@ -20,7 +21,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -92,6 +93,19 @@ class UploadResponse(BaseModel):
     status: str
     filename: str
     chunks_added: int
+    total_chunks: int
+    replaced: bool = False
+    chunks_removed: int = 0
+    duplicate_of: List[str] = Field(default_factory=list)
+
+
+class DeleteResponse(BaseModel):
+    """Structured response returned by DELETE /documents/{file_name}."""
+
+    status: str
+    file_name: str
+    chunks_removed: int
+    file_deleted: bool
     total_chunks: int
 
 
@@ -169,9 +183,41 @@ def documents() -> DocumentsResponse:
     )
 
 
+@app.delete("/documents/{file_name:path}", response_model=DeleteResponse)
+def delete_document(file_name: str) -> DeleteResponse:
+    """Delete a document from the Chroma index and remove its file from disk."""
+    try:
+        result = get_engine().delete_document(file_name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed to delete document.")
+        raise HTTPException(
+            status_code=500, detail=f"Could not delete document: {exc}"
+        ) from exc
+
+    return DeleteResponse(
+        status="deleted",
+        file_name=result["file_name"],
+        chunks_removed=result["chunks_removed"],
+        file_deleted=result["file_deleted"],
+        total_chunks=result["total_chunks"],
+    )
+
+
 @app.post("/upload", response_model=UploadResponse)
-async def upload(file: UploadFile = File(...)) -> UploadResponse:
-    """Save an uploaded document to disk and index it into ChromaDB."""
+async def upload(
+    file: UploadFile = File(...),
+    force: bool = Form(False),
+) -> UploadResponse:
+    """Save an uploaded document to disk and index it into ChromaDB.
+
+    If the same *content* is already indexed under a different name, ingestion is
+    held (``status="duplicate"``, nothing embedded) so the client can confirm.
+    Re-send with ``force=true`` to index the duplicate anyway.
+    """
     if file.filename is None:
         raise HTTPException(status_code=400, detail="Uploaded file has no filename.")
 
@@ -196,18 +242,26 @@ async def upload(file: UploadFile = File(...)) -> UploadResponse:
 
     # 2) Index the document (parse -> chunk -> embed -> persist).
     try:
-        result = get_engine().ingest_file(str(dest))
+        result = get_engine().ingest_file(str(dest), force=force)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to index uploaded file.")
         raise HTTPException(
             status_code=500, detail=f"Indexing failed: {exc}"
         ) from exc
 
+    # Ingestion held for confirmation (duplicate content, different name): nothing
+    # was indexed, so don't leave an orphan file on disk awaiting the user's call.
+    if result.get("status") == "duplicate" and not result.get("indexed", True):
+        dest.unlink(missing_ok=True)
+
     return UploadResponse(
-        status="indexed",
+        status=result.get("status", "indexed"),
         filename=result["filename"],
         chunks_added=result["chunks_added"],
         total_chunks=result["total_chunks"],
+        replaced=bool(result.get("replaced", False)),
+        chunks_removed=int(result.get("chunks_removed", 0)),
+        duplicate_of=list(result.get("duplicate_of") or []),
     )
 
 

@@ -16,11 +16,12 @@ layer (and the evaluation harness) cleanly decoupled from LlamaIndex internals.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from backend.config import settings
 
@@ -184,6 +185,20 @@ def _load_documents(path: Path) -> List[Any]:
     return documents
 
 
+def _compute_file_hash(path: Path) -> str:
+    """Return the SHA-256 hex digest of a file's raw bytes (streamed).
+
+    Used as a content fingerprint so re-uploads of byte-identical files can be
+    detected regardless of their name, and unchanged re-uploads can skip the
+    (rate-limited, billable) embedding step entirely.
+    """
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 # ---------------------------------------------------------------------------
 # Lazy, version-tolerant imports
 # ---------------------------------------------------------------------------
@@ -311,13 +326,17 @@ class RAGEngine:
             self._initialized = True
 
     # -- ingestion ---------------------------------------------------------
-    def ingest_file(self, file_path: str) -> Dict[str, Any]:
+    def ingest_file(self, file_path: str, *, force: bool = False) -> Dict[str, Any]:
         """Parse, chunk, embed, and persist a single document.
 
         Parameters
         ----------
         file_path:
             Absolute or relative path to a document (PDF, txt, md, etc.).
+        force:
+            When the same *content* is already indexed under a different name,
+            ingestion is held (``status="duplicate"``) and nothing is embedded so
+            the caller can ask the user. Pass ``force=True`` to index anyway.
 
         Returns
         -------
@@ -333,16 +352,95 @@ class RAGEngine:
 
             from llama_index.core.node_parser import SentenceSplitter
 
+            # Content fingerprint: lets us distinguish an identical re-upload
+            # (skip) from an edited file under the same name (replace), and flag
+            # the same content uploaded under a different name (duplicate).
+            content_hash = _compute_file_hash(path)
+            name_to_hash, hash_to_names = self._index_signature()
+
+            existing_hash = name_to_hash.get(path.name)
+            name_exists = path.name in name_to_hash
+
+            # Case 1: identical content already indexed under the SAME name ->
+            # nothing changed, so skip extraction + embedding entirely.
+            if name_exists and existing_hash == content_hash:
+                if path.name not in self._ingested_files:
+                    self._ingested_files.append(path.name)
+                logger.info(
+                    "Skipped '%s': identical content already indexed (unchanged).",
+                    path.name,
+                )
+                return {
+                    "filename": path.name,
+                    "status": "unchanged",
+                    "indexed": True,
+                    "chunks_added": 0,
+                    "chunks_removed": 0,
+                    "replaced": False,
+                    "duplicate_of": [],
+                    "total_chunks": self._safe_count(),
+                    "chunk_size": settings.chunk_size,
+                    "chunk_overlap": settings.chunk_overlap,
+                    "content_hash": content_hash,
+                }
+
+            # The same content may already exist under (a) different name(s).
+            duplicate_of = sorted(
+                n for n in hash_to_names.get(content_hash, set()) if n != path.name
+            )
+
+            # Case 3a: brand-new name but identical content to an existing doc.
+            # Hold ingestion (no extraction, no embedding) so the caller can ask
+            # the user whether to index a redundant copy. ``force`` overrides.
+            if duplicate_of and not name_exists and not force:
+                logger.info(
+                    "Holding '%s': content duplicates %s (awaiting confirmation).",
+                    path.name,
+                    duplicate_of,
+                )
+                return {
+                    "filename": path.name,
+                    "status": "duplicate",
+                    "indexed": False,
+                    "chunks_added": 0,
+                    "chunks_removed": 0,
+                    "replaced": False,
+                    "duplicate_of": duplicate_of,
+                    "total_chunks": self._safe_count(),
+                    "chunk_size": settings.chunk_size,
+                    "chunk_overlap": settings.chunk_overlap,
+                    "content_hash": content_hash,
+                }
+
             # Robust extraction: PyMuPDF for PDFs + a guard that refuses to index
             # garbled/binary output (e.g. when a PDF parser is missing).
             documents = _load_documents(path)
 
-            # Explicit chunking (size 512 / overlap 50) into nodes.
+            # Case 2: same name, different (or legacy/unknown) content -> drop the
+            # old chunks so the re-upload replaces rather than stacks duplicates.
+            removed = 0
+            if name_exists:
+                removed = self._delete_nodes_for_file(path.name)
+                logger.info(
+                    "Replacing '%s': removed %d existing chunk(s) before re-index.",
+                    path.name,
+                    removed,
+                )
+            replaced = removed > 0
+
+            # Explicit chunking (size 512 / overlap 50) into nodes, then stamp the
+            # content hash onto every node's metadata so future uploads can match.
             splitter = SentenceSplitter(
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
             )
             nodes = splitter.get_nodes_from_documents(documents)
+            for node in nodes:
+                try:
+                    node.metadata["content_hash"] = content_hash
+                    node.metadata.setdefault("file_name", path.name)
+                except Exception:  # noqa: BLE001
+                    pass
 
             # Insert nodes in rate-limit-friendly batches. Each batch's embedding
             # call is retried with exponential backoff on 429 / quota errors, and
@@ -350,22 +448,86 @@ class RAGEngine:
             assert self._index is not None  # for type-checkers
             self._insert_nodes_resilient(nodes)
 
-            self._ingested_files.append(path.name)
+            if path.name not in self._ingested_files:
+                self._ingested_files.append(path.name)
             total_nodes = self._safe_count()
 
+            status = "reindexed" if replaced else "indexed"
             logger.info(
-                "Ingested '%s': %d new chunks (collection total: %d).",
+                "Ingested '%s' (%s): %d new chunks (collection total: %d).%s",
                 path.name,
+                status,
                 len(nodes),
                 total_nodes,
+                f" Duplicate content of: {duplicate_of}." if duplicate_of else "",
             )
             return {
                 "filename": path.name,
+                "status": status,
+                "indexed": True,
                 "chunks_added": len(nodes),
+                "chunks_removed": removed,
+                "replaced": replaced,
+                "duplicate_of": duplicate_of,
                 "total_chunks": total_nodes,
                 "chunk_size": settings.chunk_size,
                 "chunk_overlap": settings.chunk_overlap,
+                "content_hash": content_hash,
             }
+
+    def _index_signature(
+        self,
+    ) -> Tuple[Dict[str, Optional[str]], Dict[str, set]]:
+        """Read persisted node metadata into name<->content-hash lookups.
+
+        Returns
+        -------
+        (name_to_hash, hash_to_names)
+            ``name_to_hash`` maps each indexed ``file_name`` to its stored
+            ``content_hash`` (``None`` for documents indexed before hashing was
+            introduced). ``hash_to_names`` maps each ``content_hash`` to the set
+            of file names carrying it. Caller must hold ``self._lock``.
+        """
+        name_to_hash: Dict[str, Optional[str]] = {}
+        hash_to_names: Dict[str, set] = {}
+
+        if self._chroma_collection is None:
+            return name_to_hash, hash_to_names
+
+        try:
+            records = self._chroma_collection.get(include=["metadatas"])
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to read index signature from Chroma.")
+            return name_to_hash, hash_to_names
+
+        for meta in (records or {}).get("metadatas") or []:
+            if not isinstance(meta, dict):
+                continue
+            name = meta.get("file_name") or "unknown"
+            chash = meta.get("content_hash")
+            # First non-empty hash seen for a name wins (chunks share one hash).
+            if name not in name_to_hash or (name_to_hash.get(name) is None and chash):
+                name_to_hash[name] = chash
+            if chash:
+                hash_to_names.setdefault(chash, set()).add(name)
+
+        return name_to_hash, hash_to_names
+
+    def _delete_nodes_for_file(self, file_name: str) -> int:
+        """Delete all persisted chunks whose ``file_name`` metadata matches.
+
+        Returns the number of chunks removed. Caller must hold ``self._lock``.
+        """
+        if self._chroma_collection is None:
+            return 0
+        try:
+            before = int(self._chroma_collection.count())
+            self._chroma_collection.delete(where={"file_name": file_name})
+            after = int(self._chroma_collection.count())
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to delete chunks for '%s' from Chroma.", file_name)
+            return 0
+        return max(0, before - after)
 
     def _insert_nodes_resilient(self, nodes: List[Any]) -> None:
         """Embed + persist nodes in batches, retrying on rate-limit errors.
@@ -517,6 +679,66 @@ class RAGEngine:
                 {"file_name": name, "chunks": count}
                 for name, count in sorted(counts.items())
             ]
+
+    def delete_document(self, file_name: str) -> Dict[str, Any]:
+        """Remove a document from the index and its raw file from disk.
+
+        Deletes all Chroma chunks whose ``file_name`` metadata matches, drops the
+        name from the in-memory session list, and unlinks the uploaded file from
+        ``settings.upload_path`` if present.
+
+        Parameters
+        ----------
+        file_name:
+            The document's filename (basename), as reported by ``list_documents``.
+
+        Returns
+        -------
+        Dict[str, Any]
+            Summary with chunks removed, whether the disk file was deleted, and
+            the new collection total.
+        """
+        # Guard against path traversal: only ever operate on a basename.
+        name = Path(file_name).name
+        if not name:
+            raise ValueError("A non-empty file name is required.")
+
+        with self._lock:
+            self.initialize()
+
+            chunks_removed = self._delete_nodes_for_file(name)
+
+            file_deleted = False
+            try:
+                target = settings.upload_path / name
+                if target.exists():
+                    target.unlink()
+                    file_deleted = True
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed to delete uploaded file '%s' from disk.", name)
+
+            self._ingested_files = [f for f in self._ingested_files if f != name]
+
+            if chunks_removed == 0 and not file_deleted:
+                raise FileNotFoundError(
+                    f"No indexed document or uploaded file named '{name}' was found."
+                )
+
+            total_nodes = self._safe_count()
+            logger.info(
+                "Deleted '%s': removed %d chunk(s), file_deleted=%s "
+                "(collection total: %d).",
+                name,
+                chunks_removed,
+                file_deleted,
+                total_nodes,
+            )
+            return {
+                "file_name": name,
+                "chunks_removed": chunks_removed,
+                "file_deleted": file_deleted,
+                "total_chunks": total_nodes,
+            }
 
 
 # Module-level singleton engine shared across FastAPI requests.
