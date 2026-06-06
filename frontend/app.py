@@ -51,6 +51,16 @@ def check_phoenix() -> bool:
         return False
 
 
+def list_documents() -> List[Dict[str, Any]]:
+    """Fetch all documents indexed across sessions via /documents. Never raises."""
+    try:
+        resp = requests.get(f"{BACKEND_URL}/documents", timeout=10)
+        resp.raise_for_status()
+        return resp.json().get("documents", []) or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def upload_document(file: Any) -> Tuple[bool, str]:
     """Send an uploaded file to the backend /upload endpoint."""
     try:
@@ -125,11 +135,30 @@ with st.sidebar:
         st.success("Backend API: online")
         index_info = health.get("index", {})
         st.metric("Indexed chunks", index_info.get("indexed_chunks", 0))
+
         files = index_info.get("ingested_files", [])
         if files:
             st.caption("Indexed files this session:")
             for fname in files:
                 st.markdown(f"- `{fname}`")
+
+        show_all = st.toggle(
+            "Show all indexed files (all sessions)",
+            value=False,
+            help="Lists every document persisted in Chroma across all sessions.",
+        )
+        if show_all:
+            documents = list_documents()
+            if documents:
+                st.caption(f"All indexed documents ({len(documents)} total):")
+                for doc in documents:
+                    st.markdown(
+                        f"- `{doc.get('file_name', 'unknown')}` "
+                        f"({doc.get('chunks', 0)} chunks)"
+                    )
+            else:
+                st.caption("No documents indexed yet.")
+
         st.caption(f"LLM: `{index_info.get('llm_model', 'n/a')}`")
         st.caption(f"Embeddings: `{index_info.get('embedding_model', 'n/a')}`")
     else:

@@ -6,6 +6,7 @@ Endpoints
 ---------
 GET  /            -> service banner
 GET  /health      -> liveness + index status (used by the Streamlit sidebar)
+GET  /documents   -> list every document indexed into Chroma (all sessions)
 POST /upload      -> multipart file upload; saves + indexes a document
 POST /query       -> JSON body { "question": "..." }; returns a structured answer
 
@@ -103,6 +104,21 @@ class HealthResponse(BaseModel):
     index: Dict[str, Any]
 
 
+class DocumentInfo(BaseModel):
+    """A single indexed source document and its chunk count."""
+
+    file_name: str
+    chunks: int
+
+
+class DocumentsResponse(BaseModel):
+    """Structured response returned by /documents."""
+
+    count: int
+    total_chunks: int
+    documents: List[DocumentInfo]
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -128,6 +144,28 @@ def health() -> HealthResponse:
         backend_url=settings.backend_url,
         phoenix_ui_url=settings.phoenix_ui_url,
         index=index_status,
+    )
+
+
+@app.get("/documents", response_model=DocumentsResponse)
+def documents() -> DocumentsResponse:
+    """List every document indexed into Chroma across all sessions.
+
+    Reads persisted node metadata directly from ChromaDB, so the result survives
+    process restarts (unlike the in-memory ``ingested_files`` in ``/health``).
+    """
+    try:
+        docs = get_engine().list_documents()
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed to list indexed documents.")
+        raise HTTPException(
+            status_code=500, detail=f"Could not list documents: {exc}"
+        ) from exc
+
+    return DocumentsResponse(
+        count=len(docs),
+        total_chunks=sum(int(d.get("chunks", 0)) for d in docs),
+        documents=[DocumentInfo(**d) for d in docs],
     )
 
 

@@ -480,6 +480,44 @@ class RAGEngine:
             "chroma_collection": settings.chroma_collection,
         }
 
+    def list_documents(self) -> List[Dict[str, Any]]:
+        """List every distinct source document persisted in the Chroma index.
+
+        Unlike ``status()['ingested_files']`` (an in-memory, per-process list
+        that resets on restart), this reads the persisted node metadata directly
+        from ChromaDB, so it reflects everything indexed across *all* sessions.
+
+        Returns
+        -------
+        List[Dict[str, Any]]
+            One entry per distinct ``file_name`` with its chunk count, sorted by
+            filename. Empty when nothing has been indexed.
+        """
+        with self._lock:
+            self.initialize()
+
+            if self._chroma_collection is None:
+                return []
+
+            try:
+                records = self._chroma_collection.get(include=["metadatas"])
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed to read document metadata from Chroma.")
+                return []
+
+            metadatas = (records or {}).get("metadatas") or []
+            counts: Dict[str, int] = {}
+            for meta in metadatas:
+                if not isinstance(meta, dict):
+                    continue
+                name = meta.get("file_name") or "unknown"
+                counts[name] = counts.get(name, 0) + 1
+
+            return [
+                {"file_name": name, "chunks": count}
+                for name, count in sorted(counts.items())
+            ]
+
 
 # Module-level singleton engine shared across FastAPI requests.
 _engine: Optional[RAGEngine] = None

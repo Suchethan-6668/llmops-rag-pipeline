@@ -133,8 +133,9 @@ and writes a Markdown report to `evaluation/results/evaluation_report_<ts>.md`.
 
 ## Endpoints
 
-| Method | Path      | Body / Form              | Description                          |
-| ------ | --------- | ------------------------ | ------------------------------------ |
-| GET    | `/health` | —                        | Liveness + index status              |
-| POST   | `/upload` | multipart `file`         | Save + index a document into Chroma  |
-| POST   | `/query`  | `{ "question": "..." }`  | RAG answer + retrieved contexts      |
+| Method | Path         | Body / Form              | Description                                      |
+| ------ | ------------ | ------------------------ | ------------------------------------------------ |
+| GET    | `/health`    | —                        | Liveness + index status                          |
+| GET    | `/documents` | —                        | List all indexed documents (all sessions)        |
+| POST   | `/upload`    | multipart `file`         | Save + index a document into Chroma              |
+| POST   | `/query`     | `{ "question": "..." }`  | RAG answer + retrieved contexts                  |
