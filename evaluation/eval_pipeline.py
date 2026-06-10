@@ -1,26 +1,10 @@
-"""Offline RAG evaluation harness powered by Ragas.
-
-Flow
-----
-1. Load the seed dataset (``test_dataset.json``).
-2. Call the *running* FastAPI ``/query`` endpoint for every question, collecting
-   the generated answer and the retrieved contexts.
-3. Score the collected samples with Ragas **Faithfulness** and **Answer
-   Relevance** metrics, using Gemini (via the LangChain bridge) as both the
-   judge LLM and the embedding model.
-4. Write a timestamped Markdown report next to this script.
-
-Usage
------
-    # 1. Backend must already be running (see project README launch script).
-    # 2. Upload a relevant document via the Streamlit UI or the /upload endpoint.
-    python -m evaluation.eval_pipeline
-"""
+"""Ragas eval: test_dataset.json → /threads/{id}/messages → results/*.md"""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,8 +21,6 @@ try:
     JUDGE_EMBED_MODEL: str = settings.embedding_model
     GOOGLE_API_KEY: str = settings.google_api_key
 except Exception:  # noqa: BLE001 - allow standalone execution
-    import os
-
     BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
     JUDGE_LLM_MODEL = os.getenv("LLM_MODEL", "models/gemini-2.5-flash")
     JUDGE_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
@@ -67,22 +49,53 @@ def load_dataset(path: Path = DATASET_PATH) -> List[Dict[str, Any]]:
     return samples
 
 
-def query_backend(question: str, timeout: float = 120.0) -> Dict[str, Any]:
-    """POST a single question to the FastAPI /query endpoint."""
-    url = f"{BACKEND_URL.rstrip('/')}/query"
-    resp = requests.post(url, json={"question": question}, timeout=timeout)
+def _eval_thread_id(timeout: float = 30.0) -> str:
+    """Return an eval thread id, creating one if needed (no auth)."""
+    base = BACKEND_URL.rstrip("/")
+    resp = requests.get(f"{base}/threads", timeout=timeout)
     resp.raise_for_status()
-    return resp.json()
+    threads = resp.json() or []
+    if threads:
+        return threads[0]["id"]
+    resp = requests.post(
+        f"{base}/threads",
+        json={"title": "Ragas eval"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+
+def query_backend_thread(
+    question: str,
+    thread_id: str,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    """POST a question via /threads/{id}/messages (no auth)."""
+    url = f"{BACKEND_URL.rstrip('/')}/threads/{thread_id}/messages"
+    resp = requests.post(
+        url,
+        json={"content": question, "use_history": False},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return {
+        "answer": data.get("answer", ""),
+        "contexts": data.get("contexts", []) or [],
+    }
 
 
 def collect_samples(samples: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Run every question through the backend, returning enriched records."""
+    thread_id = _eval_thread_id()
+
     collected: List[Dict[str, Any]] = []
     for sample in samples:
         question = sample["question"]
         ground_truth = sample.get("ground_truth", "")
         try:
-            result = query_backend(question)
+            result = query_backend_thread(question, thread_id)
             answer = result.get("answer", "")
             contexts = result.get("contexts", []) or []
         except Exception as exc:  # noqa: BLE001
@@ -137,45 +150,20 @@ def run_ragas(collected: List[Dict[str, Any]]) -> Dict[str, float]:
     from ragas.metrics import answer_relevancy, faithfulness
 
     metrics = [faithfulness, answer_relevancy]
+    from ragas import EvaluationDataset, evaluate
 
-    # --- Preferred path: Ragas >= 0.2 EvaluationDataset API ---------------
-    try:
-        from ragas import EvaluationDataset, evaluate
-
-        records = [
-            {
-                "user_input": item["question"],
-                "response": item["answer"],
-                "retrieved_contexts": item["contexts"],
-                "reference": item["ground_truth"],
-            }
-            for item in collected
-        ]
-        dataset = EvaluationDataset.from_list(records)
-        result = evaluate(
-            dataset=dataset,
-            metrics=metrics,
-            llm=judges["llm"],
-            embeddings=judges["embeddings"],
-        )
-        return _normalize_scores(result)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Ragas 0.2 API path failed (%s); trying legacy API.", exc)
-
-    # --- Fallback: legacy Ragas 0.1 HuggingFace-Dataset API ---------------
-    from datasets import Dataset
-    from ragas import evaluate
-
-    hf = Dataset.from_dict(
+    records = [
         {
-            "question": [i["question"] for i in collected],
-            "answer": [i["answer"] for i in collected],
-            "contexts": [i["contexts"] for i in collected],
-            "ground_truth": [i["ground_truth"] for i in collected],
+            "user_input": item["question"],
+            "response": item["answer"],
+            "retrieved_contexts": item["contexts"],
+            "reference": item["ground_truth"],
         }
-    )
+        for item in collected
+    ]
+    dataset = EvaluationDataset.from_list(records)
     result = evaluate(
-        hf,
+        dataset=dataset,
         metrics=metrics,
         llm=judges["llm"],
         embeddings=judges["embeddings"],
@@ -279,10 +267,10 @@ def main() -> int:
     try:
         health = requests.get(f"{BACKEND_URL.rstrip('/')}/health", timeout=15)
         health.raise_for_status()
-        indexed = health.json().get("index", {}).get("indexed_chunks", 0)
-        if not indexed:
+        index = health.json().get("index", {})
+        if not index.get("globals_configured") and not index.get("active_user_indexes"):
             logger.warning(
-                "Backend reports 0 indexed chunks. Upload a document first or "
+                "Backend reports no active indexes. Upload a document first or "
                 "metrics will be meaningless."
             )
     except Exception as exc:  # noqa: BLE001

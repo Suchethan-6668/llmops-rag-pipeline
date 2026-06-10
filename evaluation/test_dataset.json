@@ -1,5 +1,5 @@
 {
-  "description": "Seed evaluation set for the LLMOps RAG pipeline. Each item is sent to the FastAPI /query endpoint; the returned answer + retrieved contexts are scored with Ragas (Faithfulness, Answer Relevance). For meaningful scores, index a document about the Transformer architecture / 'Attention Is All You Need' before running. Adapt the questions/ground_truths to match your own corpus.",
+  "description": "Seed evaluation set for the LLMOps RAG pipeline. Each item is sent to POST /threads/{id}/messages; the returned answer and retrieved contexts are scored with Ragas (Faithfulness, Answer Relevance). For meaningful scores, index a document about the Transformer architecture / 'Attention Is All You Need' before running. Requires AUTH_REQUIRED=false for local eval. Adapt questions/ground_truths to match your corpus.",
   "topic": "Transformer architecture ('Attention Is All You Need')",
   "samples": [
     {

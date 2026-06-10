@@ -1,40 +1,30 @@
-# ---- Backend: API layer ----
-fastapi
-uvicorn[standard]
-python-multipart
+# Backend (FastAPI + RAG)
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-dotenv>=1.0
+pydantic-settings>=2.0
+slowapi>=0.1.9
 
-# ---- Frontend: UI layer ----
-streamlit
-requests
+# Database
+sqlalchemy[asyncio]>=2.0
+asyncpg>=0.29
+alembic>=1.13
+certifi>=2024.0
+PyJWT>=2.8
 
-# ---- RAG Orchestration (LlamaIndex + Google GenAI) ----
-llama-index
-llama-index-llms-gemini
-llama-index-embeddings-gemini
+# LlamaIndex + Gemini + Chroma
+llama-index>=0.14
+llama-index-llms-gemini>=0.6
+llama-index-embeddings-gemini>=0.4
+llama-index-vector-stores-chroma>=0.5
+chromadb>=1.5
 
-# ---- Vector Store ----
-chromadb
-llama-index-vector-stores-chroma
+# Tracing (optional; backend boots without if misconfigured)
+arize-phoenix>=17.0
+openinference-instrumentation-llama-index>=0.1
+opentelemetry-api>=1.20
 
-# ---- Document parsing (PDF text extraction) ----
-# Required for reliable PDF text extraction. Without a PDF backend installed,
-# SimpleDirectoryReader falls back to reading raw bytes -> garbled "text".
-llama-index-readers-file
-pymupdf
-pypdf
-
-# ---- Observability / Tracing (Arize Phoenix + OpenInference) ----
-arize-phoenix
-arize-phoenix-otel
-openinference-instrumentation-llama-index
-
-# ---- Evaluation ----
-ragas
-datasets
-# Ragas needs an LLM judge + embeddings; we reuse Gemini via the LangChain bridge
-langchain-google-genai
-
-# ---- Utilities ----
-python-dotenv
-pydantic
-pydantic-settings
+# Evaluation (optional: python -m evaluation.eval_pipeline)
+ragas>=0.3
+langchain-google-genai>=2.0
+requests>=2.31

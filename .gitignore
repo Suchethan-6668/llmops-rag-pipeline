@@ -10,11 +10,11 @@ venv/
 .pytest_cache/
 .mypy_cache/
 
-# Local data / vector store / uploads
+# Local runtime data (uploads, vectors, phoenix)
 data/*
 !data/.gitkeep
-uploads/
-chroma_db/
+!data/chroma/.gitkeep
+!data/uploads/.gitkeep
 
 # Phoenix / traces
 *.db
@@ -22,8 +22,10 @@ chroma_db/
 
 # Evaluation artifacts
 evaluation/results/
-evaluation/eval_results.md
-evaluation_report.md
+
+# Frontend build
+frontend/dist/
+frontend/node_modules/
 
 # OS / editor
 .DS_Store
