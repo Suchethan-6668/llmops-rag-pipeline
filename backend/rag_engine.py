@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from backend.config import settings
 
@@ -131,6 +132,15 @@ def _load_documents(path: Path) -> List[Any]:
     return documents
 
 
+def _compute_file_hash(path: Path) -> str:
+    """Return the SHA-256 hex digest of a file's raw bytes (streamed)."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _build_llm() -> Any:
     from llama_index.llms.gemini import Gemini
 
@@ -239,7 +249,13 @@ class RAGEngine:
         self.initialize(user_id)
         return self._indexes[user_id], self._chroma_collections[user_id]
 
-    def ingest_file(self, file_path: str, user_id: str) -> Dict[str, Any]:
+    def ingest_file(
+        self,
+        file_path: str,
+        user_id: str,
+        *,
+        force: bool = False,
+    ) -> Dict[str, Any]:
         path = Path(file_path).expanduser().resolve()
         if not path.exists():
             raise FileNotFoundError(f"File to ingest does not exist: {path}")
@@ -249,28 +265,145 @@ class RAGEngine:
 
             from llama_index.core.node_parser import SentenceSplitter
 
+            content_hash = _compute_file_hash(path)
+            name_to_hash, hash_to_names = self._index_signature(chroma_collection)
+
+            existing_hash = name_to_hash.get(path.name)
+            name_exists = path.name in name_to_hash
+
+            if name_exists and existing_hash == content_hash:
+                logger.info(
+                    "Skipped '%s': identical content already indexed (unchanged).",
+                    path.name,
+                )
+                return {
+                    "filename": path.name,
+                    "status": "unchanged",
+                    "indexed": True,
+                    "chunks_added": 0,
+                    "chunks_removed": 0,
+                    "replaced": False,
+                    "duplicate_of": [],
+                    "total_chunks": self._safe_count(chroma_collection),
+                    "chunk_size": settings.chunk_size,
+                    "chunk_overlap": settings.chunk_overlap,
+                    "content_hash": content_hash,
+                }
+
+            duplicate_of = sorted(
+                n for n in hash_to_names.get(content_hash, set()) if n != path.name
+            )
+
+            if duplicate_of and not name_exists and not force:
+                logger.info(
+                    "Holding '%s': content duplicates %s (awaiting confirmation).",
+                    path.name,
+                    duplicate_of,
+                )
+                return {
+                    "filename": path.name,
+                    "status": "duplicate",
+                    "indexed": False,
+                    "chunks_added": 0,
+                    "chunks_removed": 0,
+                    "replaced": False,
+                    "duplicate_of": duplicate_of,
+                    "total_chunks": self._safe_count(chroma_collection),
+                    "chunk_size": settings.chunk_size,
+                    "chunk_overlap": settings.chunk_overlap,
+                    "content_hash": content_hash,
+                }
+
             documents = _load_documents(path)
+
+            removed = 0
+            if name_exists:
+                removed = self._delete_nodes_for_file(chroma_collection, path.name)
+                logger.info(
+                    "Replacing '%s': removed %d existing chunk(s) before re-index.",
+                    path.name,
+                    removed,
+                )
+            replaced = removed > 0
 
             splitter = SentenceSplitter(
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
             )
             nodes = splitter.get_nodes_from_documents(documents)
+            for node in nodes:
+                try:
+                    node.metadata["content_hash"] = content_hash
+                    node.metadata.setdefault("file_name", path.name)
+                except Exception:  # noqa: BLE001
+                    pass
 
             self._insert_nodes_resilient(nodes, index)
             total_nodes = self._safe_count(chroma_collection)
 
+            status = "reindexed" if replaced else "indexed"
             logger.info(
-                "Indexed '%s' for user %s: %d chunks (%d total in collection).",
+                "Ingested '%s' (%s) for user %s: %d new chunks (%d total in collection).%s",
                 path.name,
+                status,
                 user_id,
                 len(nodes),
                 total_nodes,
+                f" Duplicate content of: {duplicate_of}." if duplicate_of else "",
             )
             return {
                 "filename": path.name,
+                "status": status,
+                "indexed": True,
                 "chunks_added": len(nodes),
+                "chunks_removed": removed,
+                "replaced": replaced,
+                "duplicate_of": duplicate_of,
+                "total_chunks": total_nodes,
+                "chunk_size": settings.chunk_size,
+                "chunk_overlap": settings.chunk_overlap,
+                "content_hash": content_hash,
             }
+
+    def _index_signature(
+        self,
+        chroma_collection: Any,
+    ) -> Tuple[Dict[str, Optional[str]], Dict[str, set]]:
+        name_to_hash: Dict[str, Optional[str]] = {}
+        hash_to_names: Dict[str, set] = {}
+
+        if chroma_collection is None:
+            return name_to_hash, hash_to_names
+
+        try:
+            records = chroma_collection.get(include=["metadatas"])
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to read index signature from Chroma.")
+            return name_to_hash, hash_to_names
+
+        for meta in (records or {}).get("metadatas") or []:
+            if not isinstance(meta, dict):
+                continue
+            name = meta.get("file_name") or "unknown"
+            chash = meta.get("content_hash")
+            if name not in name_to_hash or (name_to_hash.get(name) is None and chash):
+                name_to_hash[name] = chash
+            if chash:
+                hash_to_names.setdefault(chash, set()).add(name)
+
+        return name_to_hash, hash_to_names
+
+    def _delete_nodes_for_file(self, chroma_collection: Any, file_name: str) -> int:
+        if chroma_collection is None:
+            return 0
+        try:
+            before = int(chroma_collection.count())
+            chroma_collection.delete(where={"file_name": file_name})
+            after = int(chroma_collection.count())
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to delete chunks for '%s' from Chroma.", file_name)
+            return 0
+        return max(0, before - after)
 
     def _insert_nodes_resilient(self, nodes: List[Any], index: Any) -> None:
         assert index is not None

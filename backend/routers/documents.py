@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -67,6 +67,7 @@ async def list_documents(
 async def upload_document(
     request: Request,
     file: UploadFile = File(...),
+    force: bool = Form(False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
@@ -101,28 +102,65 @@ async def upload_document(
     logger.info("Indexing '%s' for user %s…", filename, user_id_str)
     try:
         result = await asyncio.to_thread(
-            get_rag_engine().ingest_file, str(dest), user_id_str
+            get_rag_engine().ingest_file,
+            str(dest),
+            user_id_str,
+            force=force,
         )
     except Exception as exc:  # noqa: BLE001
         dest.unlink(missing_ok=True)
         logger.exception("Failed to index uploaded file.")
         raise HTTPException(status_code=500, detail=f"Indexing failed: {exc}") from exc
 
-    doc = Document(
-        user_id=current_user.id,
-        filename=filename,
-        storage_path=str(dest),
-        chroma_collection=collection,
-        chunk_count=result["chunks_added"],
+    status = result.get("status", "indexed")
+
+    if status == "duplicate" and not result.get("indexed", True):
+        dest.unlink(missing_ok=True)
+        return {
+            "status": "duplicate",
+            "filename": result["filename"],
+            "chunks_added": 0,
+            "duplicate_of": list(result.get("duplicate_of") or []),
+        }
+
+    existing = await db.execute(
+        select(Document).where(
+            Document.user_id == current_user.id,
+            Document.filename == filename,
+        )
     )
-    db.add(doc)
+    doc = existing.scalar_one_or_none()
+
+    if status == "unchanged" and doc is not None:
+        return {
+            "status": "unchanged",
+            "id": str(doc.id),
+            "filename": result["filename"],
+            "chunks_added": 0,
+        }
+
+    chunk_count = result["chunks_added"]
+    if doc is None:
+        doc = Document(
+            user_id=current_user.id,
+            filename=filename,
+            storage_path=str(dest),
+            chroma_collection=collection,
+            chunk_count=chunk_count,
+        )
+        db.add(doc)
+    else:
+        doc.chunk_count = chunk_count
+        doc.storage_path = str(dest)
+
     await db.flush()
 
     return {
-        "status": "indexed",
+        "status": status,
         "id": str(doc.id),
         "filename": result["filename"],
-        "chunks_added": result["chunks_added"],
+        "chunks_added": chunk_count,
+        "duplicate_of": list(result.get("duplicate_of") or []),
     }
 
 

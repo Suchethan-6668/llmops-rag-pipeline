@@ -66,5 +66,22 @@ cd frontend && npm install && BACKEND_URL=http://localhost:8000 npm run dev -- -
 | GET/POST | `/threads/{id}/messages` | Messages / RAG chat |
 | GET | `/documents` | List indexed files |
 | POST | `/documents/upload` | Upload + index |
+| DELETE | `/documents/{id}` | Remove a document |
+
+### Upload deduplication
+
+`/documents/upload` fingerprints every file with a SHA-256 content hash (stored in each
+chunk's metadata) so re-uploads are handled intelligently instead of stacking
+duplicate vectors. The response `status` tells you what happened:
+
+| Situation | `status` | Behavior |
+| --------- | -------- | -------- |
+| Same name, **identical content** | `unchanged` | Skipped — no re-embedding (saves Gemini quota) |
+| Same name, **edited content** | `reindexed` | Old chunks dropped, new ones indexed (clean replace) |
+| **New name, identical content** | `duplicate` | **Held — not indexed.** Returns `duplicate_of` so the client can ask the user |
+| Brand-new document | `indexed` | Indexed normally |
+
+To index a held duplicate anyway, re-send the request with the form field
+`force=true`.
 
 Ragas eval: `AUTH_REQUIRED=false python -m evaluation.eval_pipeline` (local only)
