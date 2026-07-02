@@ -94,6 +94,7 @@ class Document(Base):
     storage_path: Mapped[str] = mapped_column(String(1000), nullable=False)
     chroma_collection: Mapped[str] = mapped_column(String(200), nullable=False)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    document_metadata: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

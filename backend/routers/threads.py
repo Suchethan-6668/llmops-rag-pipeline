@@ -232,4 +232,6 @@ async def send_message(
         answer=result["answer"],
         contexts=result["contexts"],
         source_count=result["source_count"],
+        query_trace=result.get("query_trace"),
+        validation=result.get("validation"),
     )

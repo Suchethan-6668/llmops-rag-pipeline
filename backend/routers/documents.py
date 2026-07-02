@@ -15,7 +15,11 @@ from backend.db.models import Document, User
 from backend.db.session import get_db
 from backend.rate_limit import limiter
 from backend.rag_engine import get_rag_engine
-from backend.schemas.documents import DocumentResponse, DocumentsListResponse
+from backend.schemas.documents import (
+    DocumentMetadataResponse,
+    DocumentResponse,
+    DocumentsListResponse,
+)
 from backend.users import get_current_user
 
 logger = logging.getLogger("llmops.documents")
@@ -23,11 +27,23 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 
 
 def _doc_response(doc: Document) -> DocumentResponse:
+    meta_raw = doc.document_metadata or {}
+    metadata = None
+    if meta_raw:
+        metadata = DocumentMetadataResponse(
+            document_title=meta_raw.get("document_title"),
+            summary=meta_raw.get("summary"),
+            keywords=list(meta_raw.get("keywords") or []),
+            file_type=meta_raw.get("file_type"),
+            page_count=meta_raw.get("page_count"),
+            word_count=meta_raw.get("word_count"),
+        )
     return DocumentResponse(
         id=str(doc.id),
         filename=doc.filename,
         chunk_count=doc.chunk_count,
         created_at=doc.created_at.isoformat(),
+        metadata=metadata,
     )
 
 
@@ -140,6 +156,7 @@ async def upload_document(
         }
 
     chunk_count = result["chunks_added"]
+    doc_metadata = result.get("document_metadata")
     if doc is None:
         doc = Document(
             user_id=current_user.id,
@@ -147,11 +164,14 @@ async def upload_document(
             storage_path=str(dest),
             chroma_collection=collection,
             chunk_count=chunk_count,
+            document_metadata=doc_metadata,
         )
         db.add(doc)
     else:
         doc.chunk_count = chunk_count
         doc.storage_path = str(dest)
+        if doc_metadata:
+            doc.document_metadata = doc_metadata
 
     await db.flush()
 

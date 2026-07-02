@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import logging
 import threading
 import time
@@ -8,6 +7,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from backend.config import settings
+from backend.rag.generation.pipeline import GenerationPipeline
+from backend.rag.ingestion.loader import compute_content_hash
+from backend.rag.ingestion.pipeline import IngestionPipeline
+from backend.rag.query.filters import build_metadata_filters
+from backend.rag.query.pipeline import QueryPipeline
+from backend.rag.retrieval.pipeline import RetrievalPipeline
 
 logger = logging.getLogger("llmops.rag_engine")
 
@@ -54,91 +59,14 @@ def _retry_with_backoff(fn: Callable[[], T], *, what: str) -> T:
 
 
 def _looks_like_garbage(text: str) -> bool:
-    sample = (text or "").strip()[:4000]
-    n = len(sample)
-    if n < 20:
-        return True
+    """Backward-compatible shim; prefer backend.rag.ingestion.validator."""
+    from backend.rag.ingestion.validator import looks_like_garbage
 
-    spaces = sum(1 for c in sample if c in " \t\n\r")
-    ascii_letters = sum(1 for c in sample if c.isascii() and c.isalpha())
-    non_ascii = sum(1 for c in sample if ord(c) > 127)
-
-    if spaces / n < 0.05:
-        return True
-    if ascii_letters / n < 0.45:
-        return True
-    if non_ascii / n > 0.25:
-        return True
-    return False
-
-
-def _load_pdf_with_pymupdf(path: Path) -> List[Any]:
-    import fitz  # PyMuPDF
-    from llama_index.core import Document
-
-    documents: List[Any] = []
-    with fitz.open(str(path)) as pdf:
-        for page_index in range(pdf.page_count):
-            text = pdf[page_index].get_text("text")
-            if text and text.strip():
-                documents.append(
-                    Document(
-                        text=text,
-                        metadata={
-                            "file_name": path.name,
-                            "page_label": str(page_index + 1),
-                        },
-                    )
-                )
-    return documents
-
-
-def _load_documents(path: Path) -> List[Any]:
-    suffix = path.suffix.lower()
-
-    if suffix == ".pdf":
-        try:
-            docs = _load_pdf_with_pymupdf(path)
-        except ImportError:
-            logger.warning(
-                "PyMuPDF (pymupdf) is not installed; falling back to the default "
-                "reader. Install 'pymupdf' for reliable PDF extraction."
-            )
-            docs = []
-        if docs:
-            combined = "\n".join(getattr(d, "text", "") for d in docs)
-            if _looks_like_garbage(combined):
-                raise ValueError(
-                    f"Extracted text from '{path.name}' is unreadable/garbled. The "
-                    "PDF is likely scanned (image-only) or uses fonts without "
-                    "proper text encoding. Run OCR on it (e.g. 'ocrmypdf') and "
-                    "re-upload."
-                )
-            return docs
-
-    from llama_index.core import SimpleDirectoryReader
-
-    documents = SimpleDirectoryReader(input_files=[str(path)]).load_data()
-    if not documents:
-        raise ValueError(f"No extractable content found in {path.name}.")
-
-    combined = "\n".join(getattr(d, "text", "") for d in documents)
-    if _looks_like_garbage(combined):
-        raise ValueError(
-            f"Extracted text from '{path.name}' is unreadable/garbled. A PDF parser "
-            "(pymupdf / pypdf) may be missing, or the file is scanned / encrypted. "
-            "Install 'pymupdf' and re-upload, or OCR the document first."
-        )
-    return documents
+    return looks_like_garbage(text)
 
 
 def _compute_file_hash(path: Path) -> str:
-    """Return the SHA-256 hex digest of a file's raw bytes (streamed)."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return compute_content_hash(path)
 
 
 def _build_llm() -> Any:
@@ -181,6 +109,10 @@ class RAGEngine:
         self._chroma_collections: Dict[str, Any] = {}
         self._initialized_users: set[str] = set()
         self._globals_configured: bool = False
+        self._ingestion_pipeline = IngestionPipeline()
+        self._query_pipeline = QueryPipeline()
+        self._retrieval_pipeline = RetrievalPipeline()
+        self._generation_pipeline = GenerationPipeline()
 
     def warmup(self) -> None:
         settings.validate_credentials()
@@ -263,8 +195,6 @@ class RAGEngine:
         with self._lock:
             index, chroma_collection = self._get_index(user_id)
 
-            from llama_index.core.node_parser import SentenceSplitter
-
             content_hash = _compute_file_hash(path)
             name_to_hash, hash_to_names = self._index_signature(chroma_collection)
 
@@ -314,7 +244,13 @@ class RAGEngine:
                     "content_hash": content_hash,
                 }
 
-            documents = _load_documents(path)
+            ingestion = self._ingestion_pipeline.run(
+                path,
+                user_id=user_id,
+                content_hash=content_hash,
+            )
+            nodes = ingestion.nodes
+            doc_metadata = ingestion.document_metadata.to_dict()
 
             removed = 0
             if name_exists:
@@ -326,19 +262,8 @@ class RAGEngine:
                 )
             replaced = removed > 0
 
-            splitter = SentenceSplitter(
-                chunk_size=settings.chunk_size,
-                chunk_overlap=settings.chunk_overlap,
-            )
-            nodes = splitter.get_nodes_from_documents(documents)
-            for node in nodes:
-                try:
-                    node.metadata["content_hash"] = content_hash
-                    node.metadata.setdefault("file_name", path.name)
-                except Exception:  # noqa: BLE001
-                    pass
-
             self._insert_nodes_resilient(nodes, index)
+            self._retrieval_pipeline.invalidate_user(user_id)
             total_nodes = self._safe_count(chroma_collection)
 
             status = "reindexed" if replaced else "indexed"
@@ -363,6 +288,7 @@ class RAGEngine:
                 "chunk_size": settings.chunk_size,
                 "chunk_overlap": settings.chunk_overlap,
                 "content_hash": content_hash,
+                "document_metadata": doc_metadata,
             }
 
     def _index_signature(
@@ -451,27 +377,126 @@ class RAGEngine:
                     ),
                     "contexts": [],
                     "source_count": 0,
+                    "query_trace": None,
                 }
 
             effective_top_k = top_k if top_k is not None else settings.top_k_retrieval
-            filters = self._build_filename_filters(document_filenames)
-            query_engine = index.as_query_engine(
-                similarity_top_k=effective_top_k,
-                filters=filters,
+
+            pipeline_result = self._query_pipeline.run(
+                question,
+                chroma_collection=chroma_collection,
+                user_selected_filenames=document_filenames,
             )
-            response = _retry_with_backoff(
-                lambda: query_engine.query(question),
-                what="Query (retrieval + generation)",
+
+            target_filenames: list[str] | None = None
+            target_sections: list[str] | None = None
+            if not pipeline_result.routing.search_all:
+                target_filenames = pipeline_result.routing.target_filenames or None
+                target_sections = pipeline_result.routing.target_sections or None
+
+            filters = build_metadata_filters(
+                filenames=target_filenames,
+                sections=target_sections,
+            )
+
+            retrieval_queries = pipeline_result.transformation.retrieval_queries
+            if not retrieval_queries:
+                retrieval_queries = [question.strip()]
+
+            retrieval_result = _retry_with_backoff(
+                lambda: self._retrieval_pipeline.retrieve(
+                    index,
+                    chroma_collection,
+                    user_id,
+                    retrieval_queries,
+                    question.strip(),
+                    top_k=effective_top_k,
+                    filters=filters,
+                ),
+                what="Hybrid retrieval + reranking",
+            )
+
+            intent = pipeline_result.understanding.intent
+            gen_prepare = self._generation_pipeline.prepare(
+                question.strip(),
+                retrieval_result.nodes,
+                intent,
+            )
+            source_nodes = gen_prepare.compressed_nodes
+
+            response = self._synthesize_response(
+                question,
+                source_nodes,
+                prompt_template=gen_prepare.prompt_template,
             )
 
         answer = str(getattr(response, "response", response)).strip()
-        contexts = self._extract_contexts(response)
+        contexts = self._extract_contexts_from_nodes(source_nodes)
+        if not contexts:
+            contexts = self._extract_contexts(response)
+
+        final_answer, validation = self._generation_pipeline.finalize(
+            question.strip(),
+            answer,
+            contexts,
+        )
+
+        query_trace = pipeline_result.to_trace_dict()
+        query_trace["retrieval"] = retrieval_result.to_trace_dict()
+        query_trace["generation"] = {
+            "compression": gen_prepare.compression_trace,
+            "prompt": gen_prepare.prompt_metadata,
+            "validation": validation.to_trace_dict(),
+        }
 
         return {
-            "answer": answer or "I could not find an answer in the indexed documents.",
+            "answer": final_answer or "I could not find an answer in the indexed documents.",
             "contexts": contexts,
             "source_count": len(contexts),
+            "query_trace": query_trace,
+            "validation": validation.to_trace_dict(),
         }
+
+    def _synthesize_response(
+        self,
+        question: str,
+        source_nodes: list[Any],
+        *,
+        prompt_template: Any | None = None,
+    ) -> Any:
+        """Generate an LLM answer from retrieved source nodes."""
+        from llama_index.core import get_response_synthesizer
+
+        if not source_nodes:
+            class _EmptyResponse:
+                response = (
+                    "I could not find relevant information in the indexed documents."
+                )
+                source_nodes: list[Any] = []
+
+            return _EmptyResponse()
+
+        kwargs: dict[str, Any] = {"response_mode": "compact"}
+        if prompt_template is not None and settings.generation_pipeline_enabled:
+            kwargs["text_qa_template"] = prompt_template
+
+        synthesizer = get_response_synthesizer(**kwargs)
+        return _retry_with_backoff(
+            lambda: synthesizer.synthesize(question, source_nodes),
+            what="Response synthesis",
+        )
+
+    @staticmethod
+    def _extract_contexts_from_nodes(source_nodes: list[Any]) -> List[str]:
+        contexts: List[str] = []
+        for node_with_score in source_nodes:
+            try:
+                text = node_with_score.node.get_content()
+            except Exception:  # noqa: BLE001
+                text = getattr(node_with_score, "text", "") or str(node_with_score)
+            if text:
+                contexts.append(text)
+        return contexts
 
     @staticmethod
     def _build_filename_filters(document_filenames: list[str] | None) -> Any | None:
@@ -552,6 +577,7 @@ class RAGEngine:
             self._indexes.pop(user_id, None)
             self._chroma_collections.pop(user_id, None)
             self._initialized_users.discard(user_id)
+            self._retrieval_pipeline.invalidate_user(user_id)
 
     def delete_document(self, filename: str, user_id: str) -> None:
         with self._lock:
@@ -570,6 +596,7 @@ class RAGEngine:
                         ids_to_delete.append(node_id)
                 if ids_to_delete:
                     chroma_collection.delete(ids=ids_to_delete)
+                    self._retrieval_pipeline.invalidate_user(user_id)
                     logger.info(
                         "Deleted %d chunks for '%s' (user=%s).",
                         len(ids_to_delete),

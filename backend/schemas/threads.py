@@ -41,3 +41,5 @@ class MessageCreateResponse(BaseModel):
     answer: str
     contexts: list[str]
     source_count: int
+    query_trace: dict | None = None
+    validation: dict | None = None

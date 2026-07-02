@@ -114,6 +114,53 @@ class Settings(BaseSettings):
     allowed_upload_extensions: str = Field(
         default=".pdf,.txt,.md", alias="ALLOWED_UPLOAD_EXTENSIONS"
     )
+    # Phase 1: Advanced ingestion & metadata
+    ingestion_summary_max_chars: int = Field(
+        default=500, alias="INGESTION_SUMMARY_MAX_CHARS"
+    )
+    # Phase 2: Query understanding, transformation, routing
+    query_pipeline_enabled: bool = Field(default=True, alias="QUERY_PIPELINE_ENABLED")
+    query_use_llm_understanding: bool = Field(
+        default=False, alias="QUERY_USE_LLM_UNDERSTANDING"
+    )
+    query_use_hyde: bool = Field(default=False, alias="QUERY_USE_HYDE")
+    query_multi_query_count: int = Field(default=3, alias="QUERY_MULTI_QUERY_COUNT")
+    query_routing_enabled: bool = Field(default=True, alias="QUERY_ROUTING_ENABLED")
+    query_routing_min_score: float = Field(default=0.15, alias="QUERY_ROUTING_MIN_SCORE")
+    query_routing_max_documents: int = Field(
+        default=3, alias="QUERY_ROUTING_MAX_DOCUMENTS"
+    )
+    # Phase 3: Hybrid retrieval & reranking
+    hybrid_retrieval_enabled: bool = Field(default=True, alias="HYBRID_RETRIEVAL_ENABLED")
+    hybrid_rrf_k: int = Field(default=60, alias="HYBRID_RRF_K")
+    hybrid_candidate_multiplier: int = Field(
+        default=3, alias="HYBRID_CANDIDATE_MULTIPLIER"
+    )
+    rerank_enabled: bool = Field(default=True, alias="RERANK_ENABLED")
+    rerank_model: str = Field(default="ms-marco-MiniLM-L-6-v2", alias="RERANK_MODEL")
+    rerank_max_length: int = Field(default=512, alias="RERANK_MAX_LENGTH")
+    # Phase 4: Context compression, prompt construction, validation
+    generation_pipeline_enabled: bool = Field(
+        default=True, alias="GENERATION_PIPELINE_ENABLED"
+    )
+    context_compression_enabled: bool = Field(
+        default=True, alias="CONTEXT_COMPRESSION_ENABLED"
+    )
+    context_max_chars: int = Field(default=8000, alias="CONTEXT_MAX_CHARS")
+    context_dedupe_threshold: float = Field(
+        default=0.85, alias="CONTEXT_DEDUPE_THRESHOLD"
+    )
+    validation_enabled: bool = Field(default=True, alias="VALIDATION_ENABLED")
+    validation_min_faithfulness: float = Field(
+        default=0.25, alias="VALIDATION_MIN_FAITHFULNESS"
+    )
+    validation_min_relevance: float = Field(
+        default=0.15, alias="VALIDATION_MIN_RELEVANCE"
+    )
+    validation_use_llm: bool = Field(default=False, alias="VALIDATION_USE_LLM")
+    validation_fail_action: str = Field(
+        default="disclaimer", alias="VALIDATION_FAIL_ACTION"
+    )
 
     @property
     def data_path(self) -> Path:
