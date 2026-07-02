@@ -1,61 +1,202 @@
 # LLMOps RAG Pipeline
 
-Decoupled RAG stack: FastAPI backend, React frontend, Ragas evaluation.
+Production-style **Advanced RAG** stack: FastAPI backend, React frontend, 10-step retrieval pipeline, Arize Phoenix tracing, and Ragas evaluation.
 
 ```
 .
-├── backend/       # FastAPI API
-├── frontend/      # React + Vite UI
-├── evaluation/    # Ragas harness
-├── data/          # uploads, chroma, phoenix (git-ignored)
-├── run.sh         # start backend + frontend
+├── backend/
+│   ├── rag/              # Advanced RAG modules (ingestion → validation)
+│   │   ├── ingestion/    # Phase 1: load, validate, chunk
+│   │   ├── metadata/     # Phase 1: document & chunk metadata
+│   │   ├── query/        # Phase 2: understand, transform, route
+│   │   ├── retrieval/    # Phase 3: BM25 + vector hybrid, reranking
+│   │   └── generation/   # Phase 4: compression, prompts, validation
+│   ├── routers/          # FastAPI routes
+│   ├── db/               # PostgreSQL models + Alembic migrations
+│   └── rag_engine.py     # Orchestrates the full pipeline
+├── frontend/             # React + Vite UI
+├── evaluation/           # Ragas offline eval harness
+├── data/                 # uploads, chroma, phoenix (git-ignored)
+├── run.sh                # start backend + frontend
 └── stop.sh
 ```
 
 ## Architecture
 
 ```
-┌──────────────┐      HTTP /api      ┌─────────────────────────────┐
-│   React UI   │ ──────────────────▶│      FastAPI backend        │
-│  (frontend/) │ ◀──────────────────│  LlamaIndex + ChromaDB      │
-└──────────────┘                    │  Gemini LLM + embeddings    │
-                                    └──────────────┬──────────────┘
-                                                   ▼
-                                          Arize Phoenix :6006
+┌──────────────┐      HTTP       ┌──────────────────────────────────────────────┐
+│   React UI   │ ──────────────▶ │              FastAPI backend                 │
+│  (frontend/) │ ◀────────────── │  LlamaIndex + ChromaDB + Gemini              │
+└──────────────┘                 │  PostgreSQL (threads, messages, documents)   │
+                                 └────────────────────┬─────────────────────────┘
+                                                      ▼
+                                             Arize Phoenix :6006
 ```
 
+### Advanced RAG pipeline (10 steps)
+
+Every chat message runs through this pipeline:
+
+| Step | Name | Module | Description |
+|------|------|--------|-------------|
+| 1 | **Ingestion** | `rag/ingestion/` | PDF (PyMuPDF), Markdown, TXT loading; garbled-text detection |
+| 2 | **Metadata** | `rag/metadata/` | Title, keywords, summary, per-chunk metadata → Chroma + PostgreSQL |
+| 3 | **Query understanding** | `rag/query/` | Intent classification + keyword/entity extraction |
+| 4 | **Query transformation** | `rag/query/` | Multi-query expansion; optional HyDE |
+| 5 | **Query routing** | `rag/query/` | Route to relevant documents via metadata scoring |
+| 6 | **Hybrid retrieval** | `rag/retrieval/` | Dense (Chroma) + sparse (BM25) fused with RRF |
+| 7 | **Reranking** | `rag/retrieval/` | FlashRank cross-encoder reranking |
+| 8 | **Context compression** | `rag/generation/` | Dedupe + extractive sentence compression |
+| 9 | **Prompt construction** | `rag/generation/` | Intent-aware prompt templates |
+| 10 | **Validation** | `rag/generation/` | Faithfulness/relevance gates; Phoenix span attributes |
+
+```
+Upload → [1 Ingestion] → [2 Metadata] → ChromaDB + PostgreSQL
+                                              ↓
+User question → [3 Understand] → [4 Transform] → [5 Route]
+                      ↓
+              [6 Hybrid retrieve] → [7 Rerank]
+                      ↓
+              [8 Compress] → [9 Prompt] → Gemini LLM → [10 Validate] → Answer
+```
+
+## Features
+
+- **Per-user isolation** — separate Chroma collections, upload dirs, and PostgreSQL rows per user
+- **Document upload** — PDF, TXT, MD with SHA-256 deduplication (unchanged / reindexed / duplicate / indexed)
+- **Conversational RAG** — threaded chat with optional history and document scoping
+- **Supabase Auth** — email/password signup, login, password reset (optional; skippable for local dev)
+- **Observability** — embedded Arize Phoenix UI with OpenTelemetry tracing
+- **Offline evaluation** — Ragas harness (Faithfulness, Answer Relevance)
+- **API traceability** — every chat response includes `query_trace` and `validation` metadata
+
 ## Setup
+
+### Prerequisites
+
+- Python 3.10+
+- Node.js 18+
+- PostgreSQL (local or Supabase)
+- [Gemini API key](https://aistudio.google.com/app/apikey)
+
+### Install
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+
 cp .env.example .env
-# Set GEMINI_API_KEY from https://aistudio.google.com/app/apikey
+# Edit .env — see Configuration below
 ```
 
-PostgreSQL: set `DATABASE_URL` in `.env` (see `.env.example`). Supabase pooler URI uses `postgresql+asyncpg://`. Schema is managed with Alembic; `./run.sh` runs `alembic upgrade head` before the API starts.
+### PostgreSQL
 
-Supabase Auth: set `SUPABASE_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `AUTH_REQUIRED=true`. For account deletion in Settings, also set `SUPABASE_SERVICE_ROLE_KEY` on the backend (server only). Add redirect `http://localhost:8501/reset-password` in Supabase dashboard.
+Local example:
 
-`AUTH_REQUIRED=false` skips login for local dev.
+```bash
+# In psql as superuser:
+CREATE USER llmops WITH PASSWORD 'llmops';
+CREATE DATABASE llmops OWNER llmops;
+```
+
+Set in `.env`:
+
+```bash
+DATABASE_URL=postgresql+asyncpg://llmops:llmops@localhost:5432/llmops
+```
+
+Run migrations:
+
+```bash
+alembic upgrade head
+```
+
+Migrations: `001` initial schema, `002` Supabase user linkage, `003` document metadata JSONB.
+
+### Frontend
+
+```bash
+cd frontend && npm install && cd ..
+```
+
+## Configuration
+
+Copy `.env.example` → `.env`. Key variables:
+
+| Variable | Required | Purpose |
+|----------|----------|---------|
+| `GEMINI_API_KEY` | Yes | Gemini LLM + embeddings |
+| `DATABASE_URL` | Yes | PostgreSQL (`postgresql+asyncpg://...`) |
+| `AUTH_REQUIRED` | No | `false` = skip login for local dev (default backend) |
+| `VITE_SUPABASE_URL` | Auth only | Supabase project URL (frontend) |
+| `VITE_SUPABASE_ANON_KEY` | Auth only | Supabase anon key (frontend) |
+| `SUPABASE_URL` | Auth only | Same URL (backend JWT verification) |
+
+### Local dev without login
+
+```bash
+AUTH_REQUIRED=false
+# Comment out or remove VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY
+```
+
+If `VITE_SUPABASE_*` are set (even placeholders), the UI shows login/signup. Remove them to go straight into the app.
+
+### Production auth (Supabase)
+
+```bash
+AUTH_REQUIRED=true
+SUPABASE_URL=https://YOUR_PROJECT.supabase.co
+VITE_SUPABASE_URL=https://YOUR_PROJECT.supabase.co
+VITE_SUPABASE_ANON_KEY=your_anon_key
+```
+
+In Supabase dashboard → Authentication → URL Configuration, add:
+
+- Site URL: `http://localhost:8501`
+- Redirect: `http://localhost:8501/reset-password`
+
+For account deletion in Settings, also set `SUPABASE_SERVICE_ROLE_KEY` (server only).
+
+### Pipeline tuning
+
+All advanced RAG settings are in `.env.example` under Phase 1–4 comments. Defaults are production-ready; override as needed:
+
+- **Phase 1:** `INGESTION_SUMMARY_MAX_CHARS`
+- **Phase 2:** `QUERY_PIPELINE_ENABLED`, `QUERY_USE_HYDE`, `QUERY_ROUTING_MIN_SCORE`
+- **Phase 3:** `HYBRID_RETRIEVAL_ENABLED`, `RERANK_ENABLED`, `RERANK_MODEL`
+- **Phase 4:** `CONTEXT_MAX_CHARS`, `VALIDATION_MIN_FAITHFULNESS`, `VALIDATION_FAIL_ACTION`
 
 ## Launch
 
 ```bash
-./run.sh    # migrations + API :8000, UI http://localhost:8501
-./stop.sh
+chmod +x run.sh stop.sh   # first time only
+./run.sh                  # migrations + API :8000, UI :8501, Phoenix :6006
 ```
 
-Deploy: run `alembic upgrade head` once per release before starting new app instances (release command / CI step — not inside every worker).
+| Service | URL |
+|---------|-----|
+| UI | http://localhost:8501 |
+| API | http://localhost:8000 |
+| API docs | http://localhost:8000/docs |
+| Phoenix | http://localhost:6006 |
 
-Manual:
+Stop: `./stop.sh` or `Ctrl+C`.
+
+### Manual start
 
 ```bash
+# Terminal 1
+source .venv/bin/activate
 alembic upgrade head
 uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir backend --loop asyncio
-cd frontend && npm install && BACKEND_URL=http://localhost:8000 npm run dev -- --port 8501
+
+# Terminal 2
+cd frontend
+BACKEND_URL=http://localhost:8000 npm run dev -- --port 8501 --strictPort
 ```
+
+Deploy: run `alembic upgrade head` once per release before starting new app instances.
 
 ## API
 
@@ -64,24 +205,70 @@ cd frontend && npm install && BACKEND_URL=http://localhost:8000 npm run dev -- -
 | GET | `/health` | Health + index status |
 | GET/POST | `/threads` | List / create chats |
 | GET/POST | `/threads/{id}/messages` | Messages / RAG chat |
-| GET | `/documents` | List indexed files |
+| GET | `/documents` | List indexed files (includes metadata) |
 | POST | `/documents/upload` | Upload + index |
 | DELETE | `/documents/{id}` | Remove a document |
+| DELETE | `/account` | Delete account (auth required) |
+
+### Chat response fields
+
+`POST /threads/{id}/messages` returns:
+
+```json
+{
+  "answer": "...",
+  "contexts": ["..."],
+  "source_count": 4,
+  "query_trace": {
+    "intent": "factual",
+    "retrieval_queries": ["..."],
+    "routed_filenames": ["doc.pdf"],
+    "retrieval": { "hybrid": { "method": "hybrid_rrf" }, "rerank": { "method": "flashrank" } },
+    "generation": { "compression": { "chars_saved": 1200 }, "validation": { "passed": true } }
+  },
+  "validation": {
+    "passed": true,
+    "faithfulness_score": 0.72,
+    "relevance_score": 0.45
+  }
+}
+```
 
 ### Upload deduplication
 
-`/documents/upload` fingerprints every file with a SHA-256 content hash (stored in each
-chunk's metadata) so re-uploads are handled intelligently instead of stacking
-duplicate vectors. The response `status` tells you what happened:
+`/documents/upload` fingerprints every file with SHA-256. Response `status`:
 
 | Situation | `status` | Behavior |
-| --------- | -------- | -------- |
-| Same name, **identical content** | `unchanged` | Skipped — no re-embedding (saves Gemini quota) |
-| Same name, **edited content** | `reindexed` | Old chunks dropped, new ones indexed (clean replace) |
-| **New name, identical content** | `duplicate` | **Held — not indexed.** Returns `duplicate_of` so the client can ask the user |
+|-----------|----------|----------|
+| Same name, identical content | `unchanged` | Skipped — no re-embedding |
+| Same name, edited content | `reindexed` | Old chunks replaced |
+| New name, identical content | `duplicate` | Held — returns `duplicate_of` |
 | Brand-new document | `indexed` | Indexed normally |
 
-To index a held duplicate anyway, re-send the request with the form field
-`force=true`.
+Re-send with `force=true` to index a held duplicate.
 
-Ragas eval: `AUTH_REQUIRED=false python -m evaluation.eval_pipeline` (local only)
+## Evaluation
+
+Offline Ragas eval against the live API:
+
+```bash
+source .venv/bin/activate
+AUTH_REQUIRED=false python -m evaluation.eval_pipeline
+```
+
+Upload a relevant document first. Reports are written to `evaluation/results/`.
+
+## Tech stack
+
+| Layer | Technology |
+|-------|------------|
+| API | FastAPI, Uvicorn, SQLAlchemy (async), Alembic |
+| RAG | LlamaIndex, ChromaDB, Google Gemini |
+| Sparse retrieval | rank-bm25 |
+| Reranking | FlashRank |
+| PDF parsing | PyMuPDF |
+| Database | PostgreSQL |
+| Auth | Supabase (JWT / JWKS) |
+| Frontend | React, Vite, TanStack Query |
+| Tracing | Arize Phoenix, OpenTelemetry |
+| Eval | Ragas, langchain-google-genai |
