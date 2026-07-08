@@ -1,0 +1,10 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="spring-ai-backend [spring-boot:run]" type="MavenRunConfiguration" factoryName="Maven">
+    <MavenSettings>
+      <option name="myRunnerId" value="MavenRunner" />
+    </MavenSettings>
+    <option name="workingDir" value="$PROJECT_DIR$" />
+    <option name="goals" value="spring-boot:run" />
+    <method v="2" />
+  </configuration>
+</component>
