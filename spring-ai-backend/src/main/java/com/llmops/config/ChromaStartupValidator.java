@@ -8,7 +8,7 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
-/** Warn at startup when Chroma mode is enabled but the server is unreachable. */
+/** Fail loud when Chroma mode is enabled but the server is unreachable. */
 @Component
 @RequiredArgsConstructor
 @Slf4j
@@ -25,17 +25,19 @@ public class ChromaStartupValidator implements ApplicationRunner {
             log.info("ChromaDB reachable at {} (vector store type: chroma).", props.chromaBaseUrl());
             return;
         }
-        log.warn(
+        String guidance =
                 """
-                ChromaDB is not reachable at {}. Start a server, for example:
-                  docker run -d --name llmops-chroma -p {}:8000 \\
+                ChromaDB is not reachable at %s. Start a server, for example:
+                  docker run -d --name llmops-chroma -p %d:8000 \\
                     -v "$(pwd)/data/chroma:/chroma/chroma" \\
                     ghcr.io/chroma-core/chroma:latest
                 Or set VECTOR_STORE_TYPE=simple to use the file-backed fallback index.
-                Note: Spring AI 1.1.x requires Chroma v2 API (collection UUID). Use initializeImmediately=true.
-                """,
-                props.chromaBaseUrl(),
-                props.chromaPort());
+                """
+                        .formatted(props.chromaBaseUrl(), props.chromaPort());
+        if (props.chromaRequireAvailable()) {
+            throw new IllegalStateException(guidance.strip());
+        }
+        log.warn(guidance);
     }
 
     private boolean isReachable(String baseUrl) {

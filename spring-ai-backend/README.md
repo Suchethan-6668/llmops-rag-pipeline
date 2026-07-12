@@ -35,6 +35,17 @@ Or run `com.llmops.SpringAiBackendApplication` from IntelliJ.
 
 Load env from the repo root `.env` (DotenvLoader reads it automatically): `GEMINI_API_KEY`, `DATABASE_URL`, `AUTH_REQUIRED`, `SUPABASE_*`.
 
+### Local without Chroma / without auth
+
+```bash
+export AUTH_REQUIRED=false
+export VECTOR_STORE_TYPE=simple
+# or keep chroma and start Docker; CHROMA_REQUIRE_AVAILABLE=true fails fast if Chroma is down
+./mvnw spring-boot:run
+```
+
+Optional hardening env vars: `CORS_ALLOWED_ORIGINS`, `SWAGGER_PUBLIC=false`, `TRUST_FORWARDED_HEADERS=true` (only behind a trusted proxy), `CHROMA_REQUIRE_AVAILABLE`.
+
 For local auth-off:
 
 ```bash

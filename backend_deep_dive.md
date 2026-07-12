@@ -2,6 +2,8 @@
 
 > A mentor-style walkthrough of every moving part in `spring-ai-backend/`.
 > This service is a production-minded port of the FastAPI LLMOps Advanced RAG API, built on **Spring Boot 3.5.16**, **Java 21**, and **Spring AI 1.1.8**.
+>
+> **Status note (current codebase):** the backend has been hardened for fail-closed auth, soft-delete account lifecycle, strict JWT claim checks, CORS allowlists, per-user RAG locks, Chroma fail-loud mode, safer error responses, and unit tests covering auth/JWT/RRF/BM25. This guide matches that current state.
 
 ---
 
@@ -23,11 +25,15 @@ Browser / Frontend
         │
         ▼
 ┌───────────────────┐
+│  AuthConfigValidator │  Startup: AUTH_REQUIRED=true requires Supabase config
+└─────────┬─────────┘
+          ▼
+┌───────────────────┐
 │  Security Wall    │  JwtAuthFilter → UserService → SupabaseJwtValidator
 └─────────┬─────────┘
           ▼
 ┌───────────────────┐
-│  Rate Limiter     │  30/min chat · 5/min upload
+│  Rate Limiter     │  30/min chat · 5/min upload (keyed by user id)
 └─────────┬─────────┘
           ▼
 ┌───────────────────┐
@@ -35,12 +41,12 @@ Browser / Frontend
 └─────────┬─────────┘
           ▼
 ┌───────────────────┐
-│  RAG Engine       │  Ingest OR Query (10-step pipeline)
+│  RAG Engine       │  Per-user locks · Ingest OR Query (10-step pipeline)
 └─────────┬─────────┘
           ▼
    ┌──────┴──────┐
    ▼             ▼
-PostgreSQL    ChromaDB / SimpleVectorStore
+PostgreSQL    ChromaDB (default; SimpleVectorStore if VECTOR_STORE_TYPE=simple)
 (app data)    (embeddings + chunks)
           │
           ▼
@@ -59,6 +65,8 @@ PostgreSQL    ChromaDB / SimpleVectorStore
 - [Chapter 6: Production Observability & Infra](#chapter-6-production-observability--infra)
 - [Appendix: Dependency Inventory](#appendix-dependency-inventory)
 - [Appendix: Config Knobs Cheat Sheet](#appendix-config-knobs-cheat-sheet)
+- [Appendix: Hardening Checklist (current)](#appendix-hardening-checklist-current)
+- [Appendix: Automated Tests](#appendix-automated-tests)
 
 ---
 
@@ -293,19 +301,20 @@ ResponseEntity.status(status).body({"detail": message})
 | **201** | Created | `POST /threads` |
 | **204** | No Content | Deletes (thread, document, account) |
 | **400** | Bad Request | Validation, bad upload, illegal RAG args |
-| **401** | Unauthorized | Missing/invalid JWT |
+| **401** | Unauthorized | Missing/invalid JWT; deactivated account; missing SecurityContext |
 | **403** | Forbidden | Account delete when auth is disabled |
 | **404** | Not Found | Thread/document not owned by caller |
+| **409** | Conflict | Supabase signup email already exists locally (no auto-link) |
 | **429** | Too Many Requests | Rate limiter |
-| **500** | Internal Error | Unexpected failures |
-| **503** | Service Unavailable | DB down; missing Supabase config during JWT verify |
+| **500** | Internal Error | Unexpected failures (generic message only — details stay in logs) |
+| **503** | Service Unavailable | DB down; missing Supabase secret/URL during JWT verify |
 
 ### 4. CODEBASE MAPPING
 
 | File | Lines |
 |------|-------|
 | `spring-ai-backend/src/main/java/com/llmops/exception/ApiException.java` | L5–15 |
-| `spring-ai-backend/src/main/java/com/llmops/exception/GlobalExceptionHandler.java` | `handleApi` ~L17–20, `handleValidation` ~L22–29, DB ~L31–40, generic ~L42–46 |
+| `spring-ai-backend/src/main/java/com/llmops/exception/GlobalExceptionHandler.java` | `handleApi`, validation, DB → 503, generic → `"Internal error"` (no stack/message leak) |
 | Controllers | Throw `new ApiException(HttpStatus.…, "…")` throughout |
 
 ---
@@ -321,7 +330,7 @@ Analogy: after showing your badge at the lobby, every floor’s door reader alre
 ### 2. THE ARCHITECTURAL COMPONENT
 
 - **`SecurityContextHolder`** (Spring Security) — thread-bound authentication
-- **`CurrentUser.require()`** — tiny util that unwraps `UserEntity` or fails loudly
+- **`CurrentUser.require()`** — unwraps `UserEntity` or throws **`ApiException(401)`** (not a raw 500)
 
 ### 3. THE STEP-BY-STEP DATA LIFE CYCLE
 
@@ -331,15 +340,15 @@ JwtAuthFilter sets Authentication(principal=UserEntity)
         ▼
 Controller calls CurrentUser.require()
         │
-        ▼
-Returns UserEntity  →  user.getId() used for ownership + RAG collection name
+        ├─ missing / wrong principal → ApiException(401) → GlobalExceptionHandler
+        └─ OK → UserEntity  →  user.getId() for ownership + RAG collection name
 ```
 
 ### 4. CODEBASE MAPPING
 
 | File | Lines |
 |------|-------|
-| `spring-ai-backend/src/main/java/com/llmops/util/CurrentUser.java` | `require()` ~L10–16 |
+| `spring-ai-backend/src/main/java/com/llmops/util/CurrentUser.java` | `require()` |
 
 ---
 
@@ -358,18 +367,26 @@ Custom **`RateLimitConfig`** implementing `WebMvcConfigurer` + `HandlerIntercept
 - **30 requests / minute** — `POST …/threads/{id}/messages`
 - **5 requests / minute** — `POST …/documents/upload`
 
-Keyed by client IP (`X-Forwarded-For` first hop, else remote address). In-memory sliding 60-second windows (`ConcurrentHashMap` + `Deque`).
+**Keying strategy (current):**
 
-**Why not Redis-backed limits yet?** Fine for a single-instance resume/demo API. Multi-instance production would share counters in Redis; the *interface* (interceptor throwing `429`) would stay the same.
+1. Prefer **`user:{uuid}`** from the authenticated `UserEntity` in `SecurityContext` (JwtAuthFilter runs first)
+2. Else fall back to **`ip:{remoteAddr}`**
+3. **`X-Forwarded-For` is ignored** unless `TRUST_FORWARDED_HEADERS=true` (only safe behind a trusted reverse proxy)
+
+In-memory sliding 60-second windows (`ConcurrentHashMap` + `Deque`).
+
+**Why not Redis-backed limits yet?** Fine for a single-instance API. Multi-instance production would share counters in Redis; the *interface* (interceptor throwing `429`) would stay the same.
 
 ### 3. THE STEP-BY-STEP DATA LIFE CYCLE
 
 ```
 POST /documents/upload
         │
-        ▼
+JwtAuthFilter installs UserEntity
+        │
 RateLimitConfig interceptor preHandle
         │
+        ├─ clientKey = user:{id} (or ip:… / trusted XFF)
         ├─ prune timestamps older than 60s
         ├─ if size >= limit → ApiException(429)
         └─ else record now → continue to DocumentController
@@ -379,7 +396,8 @@ RateLimitConfig interceptor preHandle
 
 | File | Lines |
 |------|-------|
-| `spring-ai-backend/src/main/java/com/llmops/config/RateLimitConfig.java` | Interceptor ~L23–45, `allow` ~L47–61, `clientKey` ~L63–70 |
+| `spring-ai-backend/src/main/java/com/llmops/config/RateLimitConfig.java` | Interceptor, `allow`, `clientKey` |
+| `application.properties` | `llmops.trust-forwarded-headers` |
 
 ---
 
@@ -404,6 +422,8 @@ Analogy: airport security. Everyone walks the same checkpoint. After that, board
 | **`spring-boot-starter-security`** | Industry-standard filter chain, CSRF/session/CORS hooks |
 | **Stateless sessions** | SPA + Bearer JWT; no server session cookie store |
 | **CSRF disabled** | Correct for pure Bearer-token APIs (CSRF targets cookie sessions) |
+| **CORS allowlist** | Explicit origins from `CORS_ALLOWED_ORIGINS` (never `*` with credentials) |
+| **Swagger gate** | `/swagger-ui/**` and `/v3/api-docs/**` are public only when `SWAGGER_PUBLIC=true` |
 
 **Why not “check Authorization in every controller”?** One missed endpoint = a security hole. The filter chain is fail-closed: `anyRequest().authenticated()`.
 
@@ -415,21 +435,23 @@ HTTP Request
         ▼
 SecurityFilterChain
   ├─ CSRF off
-  ├─ CORS (* patterns, credentials true)
+  ├─ CORS (allowedOrigins = corsOriginList(), credentials true)
   ├─ SessionCreationPolicy.STATELESS
   ├─ authorizeHttpRequests:
-  │     permit: /, /health, /actuator/**, /v3/api-docs/**, /swagger-ui/**, OPTIONS /**
+  │     always permit: /, /health, /actuator/health, /actuator/info, OPTIONS /**
+  │     if swaggerPublic: /v3/api-docs/**, /swagger-ui/**
   │     else: authenticated
   └─ JwtAuthFilter BEFORE UsernamePasswordAuthenticationFilter
 ```
 
-Public paths are intentionally small. Note: `/docs` redirect is **not** in `permitAll` (Swagger UI paths are). Health remains public so load balancers and Docker healthchecks work without a token.
+Public paths are intentionally small. Health remains public so load balancers and Docker healthchecks work without a token. In production, set `SWAGGER_PUBLIC=false`.
 
 ### 4. CODEBASE MAPPING
 
 | File | Lines |
 |------|-------|
-| `spring-ai-backend/src/main/java/com/llmops/security/SecurityConfig.java` | Filter chain ~L25–38, CORS ~L41–51 |
+| `spring-ai-backend/src/main/java/com/llmops/security/SecurityConfig.java` | Filter chain + CORS from `AppProperties` |
+| `application.properties` | `llmops.cors-allowed-origins`, `llmops.swagger-public` |
 | `pom.xml` | `spring-boot-starter-security` |
 
 ---
@@ -446,7 +468,8 @@ Analogy: the hotel front desk issues a room key (SecurityContext) before elevato
 
 - Extends **`OncePerRequestFilter`** (guarantees single execution per request)
 - Registered with **`addFilterBefore(..., UsernamePasswordAuthenticationFilter.class)`**
-- On auth failure: writes JSON itself (status from `ApiException`) and **does not** call `filterChain.doFilter`
+- On auth failure: clears `SecurityContext`, writes JSON via **Jackson `ObjectMapper`**, and **does not** call `filterChain.doFilter`
+- Public-path list respects **`swaggerPublic`**
 
 ### 3. THE STEP-BY-STEP DATA LIFE CYCLE
 
@@ -461,21 +484,22 @@ doFilterInternal(request, response, chain)
               SecurityContext ← UsernamePasswordAuthenticationToken(user, null, ROLE_USER)
               chain.doFilter(...)
            catch ApiException:
+              SecurityContextHolder.clearContext()
               response.status = ex.status
-              body = {"detail":"..."}
+              body = {"detail":"..."}   // ObjectMapper (safe JSON)
 ```
 
-When `AUTH_REQUIRED` is effectively off, `resolveCurrentUser` returns a **local default user** — the filter still installs an Authentication so `.authenticated()` succeeds.
+When `AUTH_REQUIRED=false`, `resolveCurrentUser` returns the **local default user** (`DEFAULT_USER_EMAIL` only — never “first user in the table”). The filter still installs an Authentication so `.authenticated()` succeeds.
 
 ### 4. CODEBASE MAPPING
 
 | File | Lines |
 |------|-------|
-| `spring-ai-backend/src/main/java/com/llmops/security/JwtAuthFilter.java` | `doFilterInternal` ~L27–48, `isPublic` ~L51–57 |
+| `spring-ai-backend/src/main/java/com/llmops/security/JwtAuthFilter.java` | `doFilterInternal`, `isPublic` |
 
 ---
 
-## 2.3 `UserService` — turning a token into an app user
+## 2.3 `UserService` + fail-closed auth config
 
 ### 1. THE "WHY" (THE CONCEPT)
 
@@ -483,39 +507,50 @@ Supabase knows a user as a UUID `sub` claim. Your RAG system knows a user as a r
 
 Analogy: a university accepts national ID cards at enrollment, then issues a student ID used for library cards, dorm keys, and LMS logins. Internally everything keys off the student ID.
 
+**Fail-closed rule:** if you say “the castle requires badges” (`AUTH_REQUIRED=true`) but forget to install the badge scanner (no Supabase URL/secret), the castle must **refuse to open** — not silently let everyone in as a shared local user.
+
 ### 2. THE ARCHITECTURAL COMPONENT
 
-- **`AppProperties.authEnabled()`** — auth is on only if `AUTH_REQUIRED=true` **and** at least one of `SUPABASE_URL` / `SUPABASE_JWT_SECRET` is set
-- **`UserRepository`** — find-or-create by email / Supabase id
-- Placeholder password hash for users created via Supabase (password login is not this API’s job)
+| Piece | Behavior (current) |
+|-------|--------------------|
+| **`AppProperties.authEnabled()`** | Equals `authRequired` — no silent disable |
+| **`AuthConfigValidator`** | Startup abort if `AUTH_REQUIRED=true` and neither `SUPABASE_URL` nor `SUPABASE_JWT_SECRET` is set |
+| **`is_active`** | Inactive / soft-deleted users get **401** even with a valid JWT |
+| **No email auto-link** | Existing email without matching `supabase_user_id` → **409 Conflict** (blocks account takeover) |
+| **Default user** | Only `findByEmail(DEFAULT_USER_EMAIL)` or create — **never** `findFirstByOrderByCreatedAtAsc` |
 
 ### 3. THE STEP-BY-STEP DATA LIFE CYCLE
 
 ```
+App start
+  AuthConfigValidator → fail if authRequired && !hasSupabaseAuthConfig()
+
 resolveCurrentUser(Authorization header)
         │
-        ├─ !authEnabled()
-        │     → getOrCreateDefaultUser()  (DEFAULT_USER_EMAIL / first user / create)
+        ├─ !authEnabled()   # AUTH_REQUIRED=false
+        │     → getOrCreateDefaultUser() by DEFAULT_USER_EMAIL only
+        │     → requireActive(user)
         │
         └─ authEnabled()
               ├─ missing Bearer → 401
-              ├─ jwtValidator.verify(token) → claims
+              ├─ jwtValidator.verify(token) → claims (aud + iss + exp + email)
               ├─ sub must be UUID
               └─ getOrCreateSupabaseUser(sub, email, displayName)
-                    ├─ find by supabase_user_id → sync profile
-                    ├─ else find by email → link supabase_user_id
-                    └─ else insert new UserEntity
+                    ├─ find by supabase_user_id → requireActive → sync profile
+                    ├─ else if email already exists → 409 (no silent link)
+                    └─ else insert new UserEntity (active=true)
 ```
 
 Downstream RAG always uses **`user.getId().toString()`** (app UUID), not the raw Supabase `sub`, for collection names and upload paths.
 
 ### 4. CODEBASE MAPPING
 
-| File | Lines |
-|------|-------|
-| `spring-ai-backend/src/main/java/com/llmops/service/UserService.java` | `resolveCurrentUser` ~L29–48, default user ~L51–63, Supabase user ~L66–94 |
-| `spring-ai-backend/src/main/java/com/llmops/config/AppProperties.java` | `authEnabled()` ~L106–112 |
-| `application.properties` | `llmops.auth-required` ~L76, Supabase props ~L79–81 |
+| File | Role |
+|------|------|
+| `service/UserService.java` | `resolveCurrentUser`, `getOrCreateDefaultUser`, `getOrCreateSupabaseUser`, `requireActive` |
+| `config/AppProperties.java` | `authEnabled()`, `hasSupabaseAuthConfig()`, `expectedJwtIssuer()`, `corsOriginList()` |
+| `config/AuthConfigValidator.java` | Fail-closed startup check |
+| `application.properties` | `llmops.auth-required`, Supabase + CORS/Swagger/Chroma knobs |
 
 ---
 
@@ -527,19 +562,22 @@ A JWT is a **tamper-evident passport**: header + claims + signature. Anyone can 
 
 1. Parse the token
 2. Verify the signature (HMAC secret **or** public keys from JWKS)
-3. Enforce claims: not expired, audience, subject, email present
+3. Enforce claims: not expired, **audience**, **issuer**, subject, email present
 
 Analogy: checking a concert wristband under UV light. Looking like a wristband is not enough — the UV mark proves the venue issued it.
 
 ### 2. THE ARCHITECTURAL COMPONENT
 
-| Library | Why |
-|---------|-----|
-| **Nimbus JOSE JWT 10.9.1** (`nimbus-jose-jwt`) | Battle-tested JWT/JWS/JWK stack used widely in production IdPs |
-| **JWKS remote fetch** | Supports modern Supabase signing (RS256/ES256/EdDSA) via `{SUPABASE_URL}/auth/v1/.well-known/jwks.json` |
-| **HS256 fallback** | Older Supabase projects signed with the JWT secret |
+| Library / rule | Why |
+|----------------|-----|
+| **Nimbus JOSE JWT 10.9.1** | Battle-tested JWT/JWS/JWK stack |
+| **JWKS remote fetch** | ES256 / RS256 / EdDSA via `{SUPABASE_URL}/auth/v1/.well-known/jwks.json` |
+| **HS256** | Legacy Supabase projects with `SUPABASE_JWT_SECRET` |
+| **Unknown alg → reject** | No “try JWKS then HS256” fallback for unexpected algorithms |
+| **Strict `aud`** | Must be `"authenticated"` (string or list containing it) |
+| **Strict `iss`** | Must match `{SUPABASE_URL}/auth/v1` (or project URL prefix) when URL is configured |
 
-**Why not `jjwt` or manual Base64 decode?** Manual decode without signature verify is a classic security footgun. Nimbus handles algorithms, key rotation via JWKS, and clock skew carefully.
+**Why not `jjwt` or manual Base64 decode?** Manual decode without signature verify is a classic security footgun.
 
 ### 3. THE STEP-BY-STEP DATA LIFE CYCLE
 
@@ -550,51 +588,59 @@ SupabaseJwtValidator.verify(token)
 SignedJWT.parse(token) → read alg
         │
         ├─ HS256 → MACVerifier(SUPABASE_JWT_SECRET)
-        ├─ ES256/RS256/EdDSA → JWKS processor
-        └─ unknown → try JWKS, then HS256
+        ├─ ES256/RS256/EdDSA → JWKS processor (alg allowlist)
+        └─ anything else → 401 unsupported algorithm
         │
         ▼
 validateCommon(claims)
   ├─ exp not past
   ├─ sub present
-  ├─ aud ≈ "authenticated"
+  ├─ aud must be "authenticated"   # hard fail if missing/wrong
+  ├─ iss must match configured Supabase project (when URL set)
   └─ email present
         │
         ▼
 JWTClaimsSet returned to UserService
 ```
 
-Missing secret/URL configuration yields **503** (misconfigured server). Bad/expired tokens yield **401**.
+Missing secret/URL configuration yields **503** (misconfigured server). Bad/expired/wrong-claim tokens yield **401**.
 
 Display name is taken from `user_metadata.display_name` or `full_name` when present.
 
 ### 4. CODEBASE MAPPING
 
-| File | Lines |
-|------|-------|
-| `spring-ai-backend/src/main/java/com/llmops/security/SupabaseJwtValidator.java` | `verify` ~L35–57, HS256 ~L59–80, JWKS ~L82–125, `validateCommon` ~L127–149, display name ~L152–164 |
-| `pom.xml` | Nimbus version property + dependency |
+| File | Role |
+|------|------|
+| `security/SupabaseJwtValidator.java` | `verify`, HS256, JWKS, `validateCommon` |
+| `src/test/.../SupabaseJwtValidatorTest.java` | aud / iss / exp unit tests |
+| `pom.xml` | Nimbus dependency |
 
 ---
 
-## 2.5 Account deletion — security-aware cleanup
+## 2.5 Account deletion — soft-delete so JWTs cannot resurrect
 
 ### 1. THE "WHY"
 
-Deleting an account is irreversible and must only work when real Supabase identity is in play (not the shared local default user).
+Deleting an account must stick. If you hard-delete the row but the client still has a valid JWT, the next request would **re-create** the user (`getOrCreateSupabaseUser`). Soft-delete keeps the `supabase_user_id`, sets `is_active=false`, and rejects that subject forever (until a brand-new signup path is designed).
 
 ### 2–4. Component, lifecycle, mapping
 
 `AccountController` → `AccountService.deleteAccount`:
 
-- Rejects if auth disabled (**403**)
-- Rejects if user has no `supabaseUserId` (**400**)
-- Purges vector store, deletes uploaded files, removes DB rows
+1. Reject if auth disabled (**403**) or not linked to Supabase (**400**)
+2. **Soft-delete immediately:** `is_active=false`, anonymize email to `deleted-{uuid}@deleted.local`, keep `supabase_user_id`
+3. Delete threads (`ThreadRepository.deleteByOwnerId`) and documents
+4. Call Supabase Admin API to delete the auth user
+5. Delete upload files under the user directory
+6. `ragEngine.purgeUser` — if vector purge fails, return **500** (account already deactivated)
+
+Later JWT for that `sub` → `requireActive` → **401** “account has been deleted or deactivated.”
 
 | File | Role |
 |------|------|
 | `controller/AccountController.java` | HTTP entry |
-| `service/AccountService.java` | Orchestrates purge |
+| `service/AccountService.java` | Soft-delete + purge orchestration |
+| `entity/UserEntity.java` | `is_active` column |
 
 ---
 
@@ -701,7 +747,7 @@ Entity mappings must match live tables or startup FAILS FAST
 
 **V1 schema tables:**
 
-1. **`users`** — id, email, hashed_password, display_name, supabase_user_id, …
+1. **`users`** — id, email, hashed_password, display_name, supabase_user_id, **`is_active`**, …
 2. **`threads`** — chat sessions owned by a user
 3. **`messages`** — roles + content + contexts JSONB
 4. **`documents`** — upload registry + `chroma_collection` name + metadata JSONB
@@ -781,8 +827,10 @@ Analogy: airport luggage screening — size limits, prohibited items list, then 
 
 - **Spring Multipart** (`spring.servlet.multipart.*`) — max ~20MB by default (`MAX_UPLOAD_BYTES`)
 - **Allow-list extensions** — `.pdf`, `.txt`, `.md` from `AppProperties`
-- **Rate limit** — 5 uploads / minute / IP
+- **Rate limit** — 5 uploads / minute / **authenticated user**
 - **Per-user directories** — `uploadDir/{userId}/filename`
+- **Path containment** — resolved destination must stay under the user upload root
+- **Delete consistency** — vector purge must succeed before the Postgres document row is removed
 
 ### 3. THE STEP-BY-STEP DATA LIFE CYCLE
 
@@ -791,28 +839,31 @@ POST /documents/upload  (multipart: file, optional force)
         │
 JwtAuthFilter → CurrentUser.require()
         │
-RateLimitConfig (5/min)
+RateLimitConfig (5/min per user)
         │
 DocumentController.upload
-  1. validateUpload (extension / blank name)
-  2. transferTo(userUploadPath)
-  3. size checks (empty / max)
-  4. ragEngine.ingestFile(path, userId, force)
-  5. if duplicate → delete saved file, return UploadResponse
-  6. else upsert DocumentEntity (Postgres) with metadata + chunk_count
+  1. validateUpload (basename + extension allow-list)
+  2. normalize dest; reject if outside uploadRoot
+  3. transferTo(dest)
+  4. size checks (empty / max)
+  5. ragEngine.ingestFile(path, userId, force)   # per-user lock
+  6. if duplicate → delete saved file, return UploadResponse
+  7. else upsert DocumentEntity (Postgres) with metadata + chunk_count
         │
 JSON UploadResponse { status, id, filename, chunks_added, ... }
 ```
+
+**Delete document:** `ragEngine.deleteDocument` first; on failure → **500** (DB row kept). File delete only if path is under `uploadPath()`.
 
 Statuses you will see: `indexed`, `reindexed`, `unchanged`, `duplicate`.
 
 ### 4. CODEBASE MAPPING
 
-| File | Lines |
-|------|-------|
-| `DocumentController.java` | `upload` ~L55–136, `validateUpload` ~L159–176 |
-| `RateLimitConfig.java` | Upload branch ~L38–39 |
-| `application.properties` | Multipart + `llmops.max-upload-bytes` / extensions |
+| File | Role |
+|------|------|
+| `DocumentController.java` | `upload`, `deleteDocument`, `validateUpload` |
+| `RateLimitConfig.java` | Upload branch |
+| `application.properties` | Multipart + upload limits |
 
 ---
 
@@ -973,7 +1024,7 @@ Analogy: a post office that accepts packages in trays of 16, waits a second betw
 | **Spring AI `EmbeddingModel`** (Google GenAI embedding starter) | `gemini-embedding-001` by default |
 | **`UserVectorStoreRegistry.HeldStore.add`** | `vectorStore.add(docs)` + append to local catalog |
 | **Chroma** (default) | HTTP vector DB, collection `user_{uuid}` |
-| **SimpleVectorStore** | File JSON fallback when Chroma down / `VECTOR_STORE_TYPE=simple` |
+| **SimpleVectorStore** | File JSON fallback when **`VECTOR_STORE_TYPE=simple`** (explicit). Not used as a silent backup when Chroma is required. |
 | Config | `EMBED_BATCH_SIZE`, retry base/max delays |
 
 ### 3. THE STEP-BY-STEP DATA LIFE CYCLE
@@ -1044,7 +1095,9 @@ Without an orchestrator, every controller would wire 12 services by hand. `RagEn
 
 ### 2. THE ARCHITECTURAL COMPONENT
 
-- Spring `@Service` with `synchronized` query/ingest methods (per-JVM safety for shared in-memory caches)
+- Spring `@Service` with **per-user locks** (`ConcurrentHashMap<String, Object> userLocks`) — user A’s ingest does not block user B’s chat
+- `ingestFile` / `query` / `deleteDocument` / `purgeUser` all synchronize on `lockFor(userId)`
+- BM25 cache is **always** invalidated after ingest (even when zero new chunks after a replace)
 - Wraps work in **`RagTracingService.traceRagQuery`** for Phoenix
 - Uses Spring AI **`ChatClient`** for final synthesis against Gemini
 
@@ -1055,7 +1108,8 @@ ThreadController.sendMessage
         │
 RagEngineService.query(question, topK, userId, threadId, filenames)
         │
-tracingService.traceRagQuery → runQuery
+synchronized (lockFor(userId))
+  tracingService.traceRagQuery → runQuery
         │
   1. storeRegistry.get(userId)
   2. empty index → friendly empty answer
@@ -1070,10 +1124,10 @@ tracingService.traceRagQuery → runQuery
 
 ### 4. CODEBASE MAPPING
 
-| File | Lines |
-|------|-------|
-| `RagEngineService.java` | `query` ~L140–159, `runQuery` ~L161–246, `synthesizeWithRetry` ~L328–351 |
-| `ThreadController.java` | `sendMessage` ~L96–166 |
+| File | Role |
+|------|------|
+| `RagEngineService.java` | `lockFor`, `ingestFile` / `ingestFileLocked`, `query`, `runQuery`, `purgeUser` |
+| `ThreadController.java` | `sendMessage` |
 
 ---
 
@@ -1155,7 +1209,7 @@ Analogy: a perfume shop organized by scent family. You bring a sample; the clerk
 
 **ChromaDB** (default) stores embeddings over HTTP. Each user gets collection `user_{uuid}` so User A never retrieves User B’s chunks.
 
-**SimpleVectorStore** is the “USB drive backup”: embeddings in a local JSON file when Docker Chroma is unavailable.
+**SimpleVectorStore** is the deliberate fallback when you set `VECTOR_STORE_TYPE=simple`. When Chroma mode is selected and `CHROMA_REQUIRE_AVAILABLE=true` (default), startup **fails** if Chroma is unreachable, and runtime Chroma errors do **not** silently fall back to an empty SimpleVectorStore.
 
 ### 2. THE ARCHITECTURAL COMPONENT
 
@@ -1189,7 +1243,8 @@ HybridRetriever.vectorRetrieve(store, query, topK, filenameFilter)
 | `HybridRetriever.java` | `vectorRetrieve` ~L101–122 |
 | `SpringAiBackendApplication.java` | Excludes Chroma auto-configuration |
 | `application.properties` | Chroma host/port ~L50–54, `llmops.vector-store-type` ~L65–69 |
-| `config/ChromaStartupValidator.java` | Warns if Chroma unreachable at boot |
+| `config/ChromaStartupValidator.java` | Fail startup when Chroma required but unreachable; otherwise warn |
+| `UserVectorStoreRegistry.java` | Throws if Chroma fails and `chromaRequireAvailable=true` |
 
 ---
 
@@ -1591,13 +1646,17 @@ Even as a resume/portfolio backend, the design choices deliberately mirror produ
 | Concern | Choice |
 |---------|--------|
 | Schema changes | Flyway + `ddl-auto=validate` |
-| Auth | Stateless JWT via Spring Security + Nimbus |
+| Auth | Stateless JWT via Spring Security + Nimbus; **fail-closed** startup |
+| Account lifecycle | Soft-delete + `is_active` so JWTs cannot resurrect users |
 | Secrets | Env / `.env`, not hardcoded |
-| Multi-tenant data | Per-user Chroma collections + ownership queries |
-| Cost control | Rate limits + embed batching + retries |
-| Debuggability | Full-trace Phoenix + query traces in API responses |
+| CORS | Explicit origin allowlist (not `*`) |
+| Multi-tenant data | Per-user Chroma collections + ownership queries + **per-user RAG locks** |
+| Cost control | Per-user rate limits + embed batching + retries |
+| Debuggability | Phoenix OTLP + query traces in API responses; prompt logging **off by default** |
 | Packaging | Multi-stage Docker, non-root user |
-| Graceful degradation | SimpleVectorStore + lexical rerank fallbacks |
+| Vector availability | Chroma required by default; SimpleVectorStore only when explicitly configured |
+| Lexical fallback | FlashRank ONNX with lexical rerank if model load fails |
+| Errors | Generic 500 bodies; details only in server logs |
 
 ---
 
@@ -1651,8 +1710,8 @@ From `spring-ai-backend/pom.xml`:
 
 1. **Google Gemini** — chat + embeddings  
 2. **PostgreSQL** — relational system of record  
-3. **ChromaDB** — vector index (or SimpleVectorStore files)  
-4. **Supabase Auth** — JWT issuer (optional locally)  
+3. **ChromaDB** — vector index (or SimpleVectorStore when `VECTOR_STORE_TYPE=simple`)  
+4. **Supabase Auth** — JWT issuer (required when `AUTH_REQUIRED=true`)  
 5. **Phoenix** — OTLP trace UI/collector  
 
 ---
@@ -1662,9 +1721,14 @@ From `spring-ai-backend/pom.xml`:
 | Env / property | Default | Effect |
 |----------------|---------|--------|
 | `SPRING_BACKEND_PORT` | `8081` | HTTP port |
-| `AUTH_REQUIRED` | `true` | Gate JWT requirement (also needs Supabase config) |
+| `AUTH_REQUIRED` | `true` | JWT required; **startup fails** if Supabase URL/secret both missing |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,http://localhost:3000` | Browser CORS allowlist |
+| `SWAGGER_PUBLIC` | `true` | When `false`, OpenAPI UI requires auth |
+| `TRUST_FORWARDED_HEADERS` | `false` | Trust `X-Forwarded-For` for rate limits (proxy only) |
 | `VECTOR_STORE_TYPE` | `chroma` | `chroma` or `simple` |
 | `CHROMA_HOST` / `CHROMA_PORT` | `localhost` / `8100` | Chroma HTTP |
+| `CHROMA_REQUIRE_AVAILABLE` | `true` | Fail startup / refuse silent Simple fallback when Chroma is down |
+| `LOG_AI_PROMPTS` / `LOG_AI_COMPLETIONS` / `LOG_VECTOR_QUERIES` | `false` | Opt-in Spring AI observation logging (PII-sensitive) |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `512` / `50` | Sentence splitter |
 | `QUERY_PIPELINE_ENABLED` | `true` | Understand/transform/route |
 | `QUERY_USE_LLM_UNDERSTANDING` | `false` | LLM JSON understanding |
@@ -1683,19 +1747,69 @@ From `spring-ai-backend/pom.xml`:
 | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | — | LLM + embeddings |
 | `DATABASE_URL` | local JDBC default | Postgres (asyncpg URLs normalized) |
 
+**Local quick start without Chroma / without auth:**
+
+```bash
+export AUTH_REQUIRED=false
+export VECTOR_STORE_TYPE=simple
+# or keep chroma + docker, with CHROMA_REQUIRE_AVAILABLE=true
+./mvnw spring-boot:run
+```
+
+---
+
+# Appendix: Hardening Checklist (current)
+
+These are the production-minded fixes already in the codebase (as of the latest polish):
+
+| Area | Behavior |
+|------|----------|
+| Auth misconfig | Startup throws if `AUTH_REQUIRED=true` without Supabase credentials |
+| Default user | Never attach anonymous traffic to “first DB user” |
+| Soft-delete | `is_active=false` + anonymized email; JWT for that `sub` stays rejected |
+| JWT claims | Strict `aud`, `iss`, exp, email; unknown alg rejected |
+| CORS | Allowlist only |
+| Rate limit | Prefer user id; XFF only if trusted |
+| RAG concurrency | Per-user locks |
+| Chroma | Fail loud by default |
+| Deletes | Vector purge failure aborts document/account cleanup paths that would leave orphans inconsistently |
+| Error bodies | Generic `"Internal error"` on unexpected 500s |
+| Prompt logs | Off by default |
+
+---
+
+# Appendix: Automated Tests
+
+Run from `spring-ai-backend/`:
+
+```bash
+./mvnw test
+```
+
+| Test class | What it guards |
+|------------|----------------|
+| `AuthConfigValidatorTest` | Fail-closed vs auth-off startup |
+| `SupabaseJwtValidatorTest` | Valid HS256; wrong aud/iss; expired |
+| `UserServiceTest` | Inactive user rejected; email conflict (no takeover link) |
+| `ReciprocalRankFusionTest` | RRF ranking math |
+| `Bm25OkapiTest` | Sparse scoring prefers matching docs |
+| `DocumentLoaderTest` | PDF load smoke (skips if sample file absent) |
+| `SpringAiBackendApplicationTests` | Main class present |
+
 ---
 
 # Suggested study path (if you are a beginner)
 
-1. Read **Chapter 1** while clicking through Swagger at `http://localhost:8081/swagger-ui.html`.
-2. Set `AUTH_REQUIRED=false`, send a request, and put a breakpoint in `JwtAuthFilter` + `CurrentUser` (**Chapter 2**).
-3. Open `V1__init_schema.sql` and the four entities side-by-side (**Chapter 3**).
+1. Read **Chapter 1** while clicking through Swagger at `http://localhost:8081/swagger-ui.html` (requires `SWAGGER_PUBLIC=true`).
+2. Set `AUTH_REQUIRED=false` (and `VECTOR_STORE_TYPE=simple` if no Chroma), send a request, and breakpoint `JwtAuthFilter` + `CurrentUser` (**Chapter 2**). Then flip auth on with real Supabase keys and watch `AuthConfigValidator` + JWT claim checks.
+3. Open `V1__init_schema.sql` and the four entities side-by-side (**Chapter 3**). Note `is_active`.
 4. Upload a tiny `.txt` file and step through `IngestionPipeline` (**Chapter 4**).
 5. Ask a question and inspect `query_trace` in the JSON response while reading RRF + BM25 (**Chapter 5**).
 6. Open Phoenix and find the `rag.query` span tree (**Chapter 6**).
+7. Skim the **Hardening Checklist** appendix so you know what “production-shaped” concretely means in this repo.
 
 When something feels magical, find the **CODEBASE MAPPING** table for that section — open the file, read the method, and re-run the request. That loop is how backend intuition is built.
 
 ---
 
-*Generated as an architectural teaching companion for the `spring-ai-backend` module in the LLMOps repository. For runtime setup commands, also see `spring-ai-backend/README.md`.*
+*Generated as an architectural teaching companion for the `spring-ai-backend` module in the LLMOps repository. Updated to match the hardened auth, CORS, locking, Chroma, and test status. For runtime setup commands, also see `spring-ai-backend/README.md`.*

@@ -1,5 +1,6 @@
 package com.llmops.config;
 
+import com.llmops.entity.UserEntity;
 import com.llmops.exception.ApiException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -7,16 +8,21 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
-/** Mirrors FastAPI slowapi limits: 30/min chat, 5/min upload. */
+/** Mirrors FastAPI slowapi limits: 30/min chat, 5/min upload. Keys by authenticated user when possible. */
 @Configuration
+@RequiredArgsConstructor
 public class RateLimitConfig implements WebMvcConfigurer {
 
+    private final AppProperties props;
     private final Map<String, Deque<Long>> chatWindows = new ConcurrentHashMap<>();
     private final Map<String, Deque<Long>> uploadWindows = new ConcurrentHashMap<>();
 
@@ -60,12 +66,18 @@ public class RateLimitConfig implements WebMvcConfigurer {
         return true;
     }
 
-    private static String clientKey(HttpServletRequest request) {
-        String forwarded = request.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
+    private String clientKey(HttpServletRequest request) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.getPrincipal() instanceof UserEntity user) {
+            return "user:" + user.getId();
+        }
+        if (props.trustForwardedHeaders()) {
+            String forwarded = request.getHeader("X-Forwarded-For");
+            if (forwarded != null && !forwarded.isBlank()) {
+                return "ip:" + forwarded.split(",")[0].trim();
+            }
         }
         String remote = request.getRemoteAddr();
-        return remote == null ? "unknown" : remote;
+        return "ip:" + (remote == null ? "unknown" : remote);
     }
 }

@@ -59,13 +59,17 @@ public class DocumentController {
         UserEntity user = CurrentUser.require();
         String filename = validateUpload(file);
         String userId = user.getId().toString();
-        Path dest = props.userUploadPath(userId).resolve(filename);
+        Path uploadRoot = props.userUploadPath(userId).toAbsolutePath().normalize();
+        Path dest = uploadRoot.resolve(filename).normalize();
+        if (!dest.startsWith(uploadRoot)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid upload path.");
+        }
 
         try {
             file.transferTo(dest);
         } catch (Exception ex) {
             log.error("Failed to save uploaded file", ex);
-            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Could not save uploaded file: " + ex.getMessage());
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Could not save uploaded file.");
         }
 
         try {
@@ -131,7 +135,7 @@ public class DocumentController {
                 // ignore
             }
             log.error("Failed to index uploaded file", ex);
-            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Indexing failed: " + ex.getMessage());
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Indexing failed.");
         }
     }
 
@@ -146,10 +150,19 @@ public class DocumentController {
         try {
             ragEngine.deleteDocument(doc.getFilename(), user.getId().toString());
         } catch (Exception ex) {
-            log.warn("Could not remove vectors for {}: {}", doc.getFilename(), ex.getMessage());
+            log.error("Could not remove vectors for {}", doc.getFilename(), ex);
+            throw new ApiException(
+                    HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Could not remove document from the vector index. Try again.");
         }
         try {
-            Files.deleteIfExists(Path.of(doc.getStoragePath()));
+            Path storage = Path.of(doc.getStoragePath()).toAbsolutePath().normalize();
+            Path uploadRoot = props.uploadPath().toAbsolutePath().normalize();
+            if (storage.startsWith(uploadRoot)) {
+                Files.deleteIfExists(storage);
+            } else {
+                log.warn("Refusing to delete file outside upload root: {}", storage);
+            }
         } catch (Exception ex) {
             log.warn("Could not delete file {}: {}", doc.getStoragePath(), ex.getMessage());
         }

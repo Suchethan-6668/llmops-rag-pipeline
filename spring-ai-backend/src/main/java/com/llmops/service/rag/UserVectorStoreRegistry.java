@@ -153,6 +153,14 @@ public class UserVectorStoreRegistry {
                         catalog.size());
                 return new HeldStore(chromaStore, catalog, true);
             } catch (Exception ex) {
+                if (props.chromaRequireAvailable()) {
+                    throw new IllegalStateException(
+                            "Chroma unavailable for user "
+                                    + userId
+                                    + " and chroma-require-available=true: "
+                                    + ex.getMessage(),
+                            ex);
+                }
                 log.warn(
                         "Chroma unavailable for user {} ({}). Falling back to SimpleVectorStore.",
                         userId,

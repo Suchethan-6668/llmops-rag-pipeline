@@ -51,7 +51,7 @@ public class UserService {
     public UserEntity getOrCreateDefaultUser() {
         return userRepository
                 .findByEmail(props.defaultUserEmail())
-                .or(() -> userRepository.findFirstByOrderByCreatedAtAsc())
+                .map(this::requireActive)
                 .orElseGet(() -> {
                     UserEntity user = new UserEntity();
                     user.setEmail(props.defaultUserEmail());
@@ -62,11 +62,16 @@ public class UserService {
                 });
     }
 
+    /**
+     * Resolve by Supabase subject only. Does not auto-link arbitrary local rows by email (account
+     * takeover risk). Inactive / soft-deleted accounts are rejected even if the JWT is still valid.
+     */
     @Transactional
     public UserEntity getOrCreateSupabaseUser(String supabaseUserId, String email, String displayName) {
         return userRepository
                 .findBySupabaseUserId(supabaseUserId)
                 .map(user -> {
+                    requireActive(user);
                     if (email != null && !email.equals(user.getEmail())) {
                         user.setEmail(email);
                     }
@@ -75,14 +80,13 @@ public class UserService {
                     }
                     return user;
                 })
-                .or(() -> userRepository.findByEmail(email).map(user -> {
-                    user.setSupabaseUserId(supabaseUserId);
-                    if (displayName != null && (user.getDisplayName() == null || user.getDisplayName().isBlank())) {
-                        user.setDisplayName(displayName);
-                    }
-                    return user;
-                }))
                 .orElseGet(() -> {
+                    if (userRepository.findByEmail(email).isPresent()) {
+                        throw new ApiException(
+                                HttpStatus.CONFLICT,
+                                "An account with this email already exists. Sign in with the original method "
+                                        + "or contact support.");
+                    }
                     UserEntity user = new UserEntity();
                     user.setEmail(email);
                     user.setSupabaseUserId(supabaseUserId);
@@ -91,5 +95,14 @@ public class UserService {
                     user.setActive(true);
                     return userRepository.save(user);
                 });
+    }
+
+    private UserEntity requireActive(UserEntity user) {
+        if (!user.isActive()) {
+            throw new ApiException(
+                    HttpStatus.UNAUTHORIZED,
+                    "This account has been deleted or deactivated. Sign up again if you need access.");
+        }
+        return user;
     }
 }

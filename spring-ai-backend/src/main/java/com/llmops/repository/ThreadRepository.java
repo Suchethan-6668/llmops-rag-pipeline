@@ -10,4 +10,6 @@ public interface ThreadRepository extends JpaRepository<ThreadEntity, UUID> {
     List<ThreadEntity> findByOwnerIdOrderByUpdatedAtDesc(UUID ownerId);
 
     Optional<ThreadEntity> findByIdAndOwnerId(UUID id, UUID ownerId);
+
+    void deleteByOwnerId(UUID ownerId);
 }

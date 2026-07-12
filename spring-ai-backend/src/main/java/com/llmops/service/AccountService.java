@@ -2,11 +2,11 @@ package com.llmops.service;
 
 import com.llmops.config.AppProperties;
 import com.llmops.entity.DocumentEntity;
-import com.llmops.repository.DocumentRepository;
-import com.llmops.exception.ApiException;
-import com.llmops.service.rag.RagEngineService;
 import com.llmops.entity.UserEntity;
+import com.llmops.exception.ApiException;
+import com.llmops.repository.DocumentRepository;
 import com.llmops.repository.UserRepository;
+import com.llmops.service.rag.RagEngineService;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
@@ -31,6 +31,10 @@ public class AccountService {
     private final RagEngineService ragEngine;
     private final RestClient.Builder restClientBuilder;
 
+    /**
+     * Soft-deletes the local account ({@code is_active=false}) so a still-valid JWT cannot
+     * resurrect the user, then removes Supabase auth + vectors + files.
+     */
     @Transactional
     public void deleteAccount(UserEntity currentUser) {
         if (!props.authEnabled()) {
@@ -42,6 +46,9 @@ public class AccountService {
             throw new ApiException(
                     HttpStatus.BAD_REQUEST, "This account is not linked to Supabase auth.");
         }
+        if (!currentUser.isActive()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "This account is already deleted.");
+        }
 
         String userIdStr = currentUser.getId().toString();
         String supabaseUserId = currentUser.getSupabaseUserId();
@@ -50,7 +57,23 @@ public class AccountService {
         List<Path> paths = docs.stream().map(d -> Path.of(d.getStoragePath())).toList();
         Path uploadDir = props.uploadPath().resolve(userIdStr);
 
-        userRepository.delete(currentUser);
+        // Soft-delete first so concurrent JWT requests see inactive immediately.
+        currentUser.setActive(false);
+        currentUser.setEmail("deleted-" + currentUser.getId() + "@deleted.local");
+        currentUser.setDisplayName("Deleted User");
+        userRepository.save(currentUser);
+
+        // Remove owned documents/threads via cascade by clearing collections then flushing,
+        // while keeping the soft-deleted user row (supabase id retained for reject-on-login).
+        documentRepository.deleteAll(docs);
+        if (currentUser.getThreads() != null) {
+            currentUser.getThreads().clear();
+        }
+        if (currentUser.getDocuments() != null) {
+            currentUser.getDocuments().clear();
+        }
+        userRepository.save(currentUser);
+
         deleteSupabaseAuthUser(supabaseUserId);
 
         for (Path path : paths) {
@@ -78,8 +101,11 @@ public class AccountService {
             ragEngine.purgeUser(userIdStr);
         } catch (Exception ex) {
             log.error("Failed to purge vector index for user {}", userIdStr, ex);
+            throw new ApiException(
+                    HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Account deactivated but vector cleanup failed. Contact support.");
         }
-        log.info("Deleted account for user {} (supabase={})", userIdStr, supabaseUserId);
+        log.info("Soft-deleted account for user {} (supabase={})", userIdStr, supabaseUserId);
     }
 
     private void deleteSupabaseAuthUser(String supabaseUserId) {

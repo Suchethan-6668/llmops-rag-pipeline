@@ -33,6 +33,17 @@ public record AppProperties(
         String supabaseUrl,
         String supabaseJwtSecret,
         String supabaseServiceRoleKey,
+        /** Comma-separated browser origins allowed for CORS (never use * with credentials). */
+        String corsAllowedOrigins,
+        /** When false, Swagger UI and OpenAPI docs require authentication. */
+        boolean swaggerPublic,
+        /** When true, trust X-Forwarded-For for rate limiting (only behind a trusted proxy). */
+        boolean trustForwardedHeaders,
+        /**
+         * When vector-store-type=chroma, refuse startup / refuse silent SimpleVectorStore fallback
+         * if Chroma is unreachable.
+         */
+        boolean chromaRequireAvailable,
         int ingestionSummaryMaxChars,
         int embedBatchSize,
         double embedBatchDelaySeconds,
@@ -103,11 +114,33 @@ public record AppProperties(
                 .collect(Collectors.toSet());
     }
 
+    /**
+     * Auth is on iff {@code AUTH_REQUIRED=true}. Misconfiguration (auth required but no Supabase
+     * credentials) must fail at startup via {@link AuthConfigValidator} — never silently disable.
+     */
     public boolean authEnabled() {
-        if (!authRequired) {
-            return false;
-        }
+        return authRequired;
+    }
+
+    public boolean hasSupabaseAuthConfig() {
         return (supabaseUrl != null && !supabaseUrl.isBlank())
                 || (supabaseJwtSecret != null && !supabaseJwtSecret.isBlank());
+    }
+
+    public String expectedJwtIssuer() {
+        if (supabaseUrl == null || supabaseUrl.isBlank()) {
+            return null;
+        }
+        return supabaseUrl.replaceAll("/$", "") + "/auth/v1";
+    }
+
+    public java.util.List<String> corsOriginList() {
+        if (corsAllowedOrigins == null || corsAllowedOrigins.isBlank()) {
+            return java.util.List.of("http://localhost:5173", "http://localhost:3000");
+        }
+        return Arrays.stream(corsAllowedOrigins.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toList();
     }
 }

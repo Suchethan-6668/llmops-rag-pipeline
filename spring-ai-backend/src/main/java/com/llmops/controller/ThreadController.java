@@ -134,7 +134,7 @@ public class ThreadController {
             throw new ApiException(HttpStatus.BAD_REQUEST, ex.getMessage());
         } catch (Exception ex) {
             log.error("RAG query failed for thread {}", threadId, ex);
-            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Query failed: " + ex.getMessage());
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Query failed.");
         }
 
         MessageEntity userMsg = new MessageEntity();

@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
@@ -51,6 +52,12 @@ public class RagEngineService {
     private String embeddingModel;
 
     private volatile boolean globalsConfigured;
+    /** Per-user locks so one tenant's ingest/query does not block others. */
+    private final ConcurrentHashMap<String, Object> userLocks = new ConcurrentHashMap<>();
+
+    private Object lockFor(String userId) {
+        return userLocks.computeIfAbsent(userId, id -> new Object());
+    }
 
     public void warmup() {
         globalsConfigured = true;
@@ -68,7 +75,13 @@ public class RagEngineService {
         return status;
     }
 
-    public synchronized IngestResult ingestFile(String filePath, String userId, boolean force) {
+    public IngestResult ingestFile(String filePath, String userId, boolean force) {
+        synchronized (lockFor(userId)) {
+            return ingestFileLocked(filePath, userId, force);
+        }
+    }
+
+    private IngestResult ingestFileLocked(String filePath, String userId, boolean force) {
         Path path = Path.of(filePath).toAbsolutePath().normalize();
         if (!Files.exists(path)) {
             throw new IllegalArgumentException("File to ingest does not exist: " + path);
@@ -118,8 +131,9 @@ public class RagEngineService {
 
         if (!chunks.isEmpty()) {
             addInBatches(held, chunks, userId);
-            retrievalPipeline.invalidateUser(userId);
         }
+        // Always invalidate BM25 — including reindex that only removed chunks.
+        retrievalPipeline.invalidateUser(userId);
 
         String status = removed > 0 ? "reindexed" : "indexed";
         log.info("Ingested '{}' ({}) for user {}: {} new chunks.", fileName, status, userId, chunks.size());
@@ -137,7 +151,7 @@ public class RagEngineService {
                 docMetadata);
     }
 
-    public synchronized RagQueryResult query(
+    public RagQueryResult query(
             String question,
             Integer topK,
             String userId,
@@ -150,12 +164,14 @@ public class RagEngineService {
             throw new IllegalArgumentException("Query string must not be empty.");
         }
 
-        return tracingService.traceRagQuery(
-                question,
-                userId,
-                threadId,
-                () -> runQuery(question, topK, userId, documentFilenames),
-                RagQueryResult::answer);
+        synchronized (lockFor(userId)) {
+            return tracingService.traceRagQuery(
+                    question,
+                    userId,
+                    threadId,
+                    () -> runQuery(question, topK, userId, documentFilenames),
+                    RagQueryResult::answer);
+        }
     }
 
     private RagQueryResult runQuery(
@@ -245,17 +261,22 @@ public class RagEngineService {
                 validation.toTrace());
     }
 
-    public synchronized void deleteDocument(String fileName, String userId) {
-        UserVectorStoreRegistry.HeldStore held = storeRegistry.get(userId);
-        markGlobalsConfigured();
-        held.deleteByFileName(fileName);
-        storeRegistry.save(userId);
-        retrievalPipeline.invalidateUser(userId);
+    public void deleteDocument(String fileName, String userId) {
+        synchronized (lockFor(userId)) {
+            UserVectorStoreRegistry.HeldStore held = storeRegistry.get(userId);
+            markGlobalsConfigured();
+            held.deleteByFileName(fileName);
+            storeRegistry.save(userId);
+            retrievalPipeline.invalidateUser(userId);
+        }
     }
 
     public void purgeUser(String userId) {
-        storeRegistry.purgeUser(userId);
-        retrievalPipeline.invalidateUser(userId);
+        synchronized (lockFor(userId)) {
+            storeRegistry.purgeUser(userId);
+            retrievalPipeline.invalidateUser(userId);
+            userLocks.remove(userId);
+        }
     }
 
     public String vectorStoreBackend() {
