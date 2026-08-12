@@ -1,0 +1,23 @@
+.git
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.idea
+.vscode
+.DS_Store
+*.swp
+
+.env
+data/
+evaluation/results/
+.phoenix/
+
+# Not part of the backend image (built separately)
+frontend/
+spring-ai-backend/
+*.md
+!README.md
+scripts/

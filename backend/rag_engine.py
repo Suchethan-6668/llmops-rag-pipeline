@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from backend.config import settings
+from backend.instrumentation import annotate_openinference_span, get_tracer
 from backend.rag.generation.pipeline import GenerationPipeline
+from backend.rag.generation.prompts import non_rag_reply
 from backend.rag.ingestion.loader import compute_content_hash
 from backend.rag.ingestion.pipeline import IngestionPipeline
 from backend.rag.query.filters import build_metadata_filters
@@ -192,6 +194,37 @@ class RAGEngine:
         if not path.exists():
             raise FileNotFoundError(f"File to ingest does not exist: {path}")
 
+        tracer = get_tracer()
+        with tracer.start_as_current_span("llmops.rag.ingest") as span:
+            span.set_attribute("user_id", user_id)
+            span.set_attribute("document.filename", path.name)
+            span.set_attribute("document.force", bool(force))
+            annotate_openinference_span(
+                span, kind="CHAIN", input_value=path.name
+            )
+            result = self._ingest_file_locked(path, user_id, force=force)
+            span.set_attribute("document.status", str(result.get("status") or ""))
+            span.set_attribute(
+                "document.chunks_added", int(result.get("chunks_added") or 0)
+            )
+            chunks = int(result.get("chunks_added") or 0)
+            annotate_openinference_span(
+                span,
+                kind="CHAIN",
+                output_value=(
+                    f"status={result.get('status') or ''} chunks_added={chunks}"
+                ),
+                status_ok=True,
+            )
+            return result
+
+    def _ingest_file_locked(
+        self,
+        path: Path,
+        user_id: str,
+        *,
+        force: bool = False,
+    ) -> Dict[str, Any]:
         with self._lock:
             index, chroma_collection = self._get_index(user_id)
 
@@ -366,8 +399,84 @@ class RAGEngine:
         if not question or not question.strip():
             raise ValueError("Query string must not be empty.")
 
+        tracer = get_tracer()
+        with tracer.start_as_current_span("llmops.rag.query") as span:
+            span.set_attribute("user_id", user_id)
+            span.set_attribute("rag.question", question.strip()[:500])
+            if document_filenames:
+                span.set_attribute("rag.document_count", len(document_filenames))
+            annotate_openinference_span(
+                span, kind="CHAIN", input_value=question.strip()
+            )
+            result = self._query_locked(
+                question=question,
+                top_k=top_k,
+                user_id=user_id,
+                document_filenames=document_filenames,
+            )
+            intent = (result.get("query_trace") or {}).get("intent")
+            if intent:
+                span.set_attribute("rag.intent", str(intent))
+            span.set_attribute("rag.source_count", int(result.get("source_count") or 0))
+            annotate_openinference_span(
+                span,
+                kind="CHAIN",
+                output_value=str(result.get("answer") or ""),
+                status_ok=True,
+            )
+            return result
+
+    def _query_locked(
+        self,
+        *,
+        question: str,
+        top_k: int | None,
+        user_id: str,
+        document_filenames: list[str] | None,
+    ) -> Dict[str, Any]:
         with self._lock:
             index, chroma_collection = self._get_index(user_id)
+
+            effective_top_k = top_k if top_k is not None else settings.top_k_retrieval
+
+            pipeline_result = self._query_pipeline.run(
+                question,
+                chroma_collection=chroma_collection,
+                user_selected_filenames=document_filenames,
+            )
+
+            if pipeline_result.understanding.skips_retrieval:
+                intent = pipeline_result.understanding.intent
+                answer = non_rag_reply(intent)
+                query_trace = pipeline_result.to_trace_dict()
+                query_trace["retrieval"] = {
+                    "hybrid": {"method": "skipped_non_rag"},
+                    "rerank": {"method": "skipped_non_rag"},
+                    "final_count": 0,
+                }
+                query_trace["generation"] = {
+                    "compression": {"enabled": False, "method": "skipped_non_rag"},
+                    "prompt": {"template": f"intent_{intent.value}"},
+                    "validation": {
+                        "passed": True,
+                        "faithfulness_score": 1.0,
+                        "relevance_score": 1.0,
+                        "method": "skipped_non_rag",
+                        "action_taken": "none",
+                    },
+                }
+                logger.info(
+                    "Non-RAG short-circuit for user %s (intent=%s).",
+                    user_id,
+                    intent.value,
+                )
+                return {
+                    "answer": answer,
+                    "contexts": [],
+                    "source_count": 0,
+                    "query_trace": query_trace,
+                    "validation": query_trace["generation"]["validation"],
+                }
 
             if self._safe_count(chroma_collection) == 0:
                 return {
@@ -377,16 +486,8 @@ class RAGEngine:
                     ),
                     "contexts": [],
                     "source_count": 0,
-                    "query_trace": None,
+                    "query_trace": pipeline_result.to_trace_dict(),
                 }
-
-            effective_top_k = top_k if top_k is not None else settings.top_k_retrieval
-
-            pipeline_result = self._query_pipeline.run(
-                question,
-                chroma_collection=chroma_collection,
-                user_selected_filenames=document_filenames,
-            )
 
             target_filenames: list[str] | None = None
             target_sections: list[str] | None = None
@@ -397,6 +498,7 @@ class RAGEngine:
             filters = build_metadata_filters(
                 filenames=target_filenames,
                 sections=target_sections,
+                user_id=user_id,
             )
 
             retrieval_queries = pipeline_result.transformation.retrieval_queries

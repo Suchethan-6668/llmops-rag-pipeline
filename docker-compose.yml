@@ -1,0 +1,94 @@
+# LLMOps — optional local full stack.
+# Backend and frontend images are built from exclusive Dockerfiles and can be
+# deployed separately to different clouds (see DOCKER.md).
+
+name: llmops-fastapi
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: llmops
+      POSTGRES_PASSWORD: llmops
+      POSTGRES_DB: llmops
+    ports:
+      - "5433:5432"
+    volumes:
+      - llmops_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmops -d llmops"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    restart: unless-stopped
+    ports:
+      # HTTP collector + UI. Do not publish 4317 (OTLP gRPC) — the FastAPI
+      # backend sends OTLP over HTTP to phoenix:6006, and host:4317 is often
+      # already taken by a local Phoenix/uvicorn process.
+      - "6006:6006"
+    volumes:
+      - llmops_phoenix:/phoenix/.data
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: llmops-backend:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      phoenix:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://llmops:llmops@db:5432/llmops
+      DATABASE_SSL_VERIFY: "false"
+      BACKEND_HOST: 0.0.0.0
+      BACKEND_PORT: "8000"
+      BACKEND_URL: http://localhost:8000
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-false}
+      PHOENIX_LAUNCH_LOCAL: "false"
+      PHOENIX_UI_URL: http://localhost:6006
+      PHOENIX_COLLECTOR_ENDPOINT: http://phoenix:6006
+      DATA_DIR: data
+      UPLOAD_DIR: data/uploads
+      CHROMA_DIR: data/chroma
+      RERANK_MODEL: ${RERANK_MODEL:-ms-marco-TinyBERT-L-2-v2}
+    ports:
+      - "8000:8000"
+    volumes:
+      - llmops_data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 10
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        # Browser → host-mapped API (frontend image has no backend coupling)
+        VITE_BACKEND_URL: ${VITE_BACKEND_URL:-http://localhost:8000}
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
+        VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:-}
+    image: llmops-frontend:latest
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "8501:80"
+
+volumes:
+  llmops_pgdata:
+  llmops_data:
+  llmops_phoenix:

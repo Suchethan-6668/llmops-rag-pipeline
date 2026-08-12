@@ -14,6 +14,13 @@ class QueryIntent(str, Enum):
     DEFINITION = "definition"
     LIST = "list"
     GENERAL = "general"
+    CHITCHAT = "chitchat"
+    OUT_OF_SCOPE = "out_of_scope"
+
+    @property
+    def skips_retrieval(self) -> bool:
+        """Non-RAG intents answered without vector/BM25 search."""
+        return self in {QueryIntent.CHITCHAT, QueryIntent.OUT_OF_SCOPE}
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +154,10 @@ class QueryUnderstanding:
     requires_broad_search: bool = False
     method: str = "rule_based"
 
+    @property
+    def skips_retrieval(self) -> bool:
+        return self.intent.skips_retrieval
+
 
 @dataclass(slots=True)
 class QueryTransformation:
@@ -179,6 +190,7 @@ class QueryPipelineResult:
     def to_trace_dict(self) -> dict[str, Any]:
         return {
             "intent": self.understanding.intent.value,
+            "skips_retrieval": self.understanding.skips_retrieval,
             "keywords": self.understanding.keywords,
             "entities": self.understanding.entities,
             "understanding_method": self.understanding.method,

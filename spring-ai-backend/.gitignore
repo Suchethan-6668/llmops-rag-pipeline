@@ -4,6 +4,10 @@ target/
 !**/src/main/**/target/
 !**/src/test/**/target/
 
+# Compiled classes (including accidental out-of-tree builds)
+*.class
+/org/
+
 ### STS ###
 .apt_generated
 .classpath
@@ -31,3 +35,14 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Local env / runtime
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.log
+*.db
+*.sqlite3
+.phoenix/
+data/

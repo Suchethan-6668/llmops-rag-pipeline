@@ -1,34 +1,66 @@
-# Secrets
+# Secrets / local env (keep committed templates)
 .env
+.env.*
+!.env.example
+!.env.*.example
 
 # Python
 __pycache__/
 *.py[cod]
+*$py.class
+.Python
 .venv/
 venv/
+env/
 *.egg-info/
+.eggs/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.cache/
+*.egg
 
 # Local runtime data (uploads, vectors, phoenix)
-data/*
+# Un-ignore dirs first so placeholder .gitkeep files can be tracked.
+data/**
 !data/.gitkeep
+!data/chroma/
 !data/chroma/.gitkeep
+!data/uploads/
 !data/uploads/.gitkeep
+!data/phoenix/
+!data/phoenix/.gitkeep
 
-# Phoenix / traces
+# Phoenix / local DBs / model caches
 *.db
+*.sqlite3
 .phoenix/
+.flashrank/
+**/ms-marco-*/
 
 # Evaluation artifacts
 evaluation/results/
 
-# Frontend build
+# Logs
+logs/
+*.log
+
+# Frontend (belt-and-suspenders; see frontend/.gitignore)
 frontend/dist/
+frontend/dist-ssr/
 frontend/node_modules/
 
 # OS / editor
 .DS_Store
+Thumbs.db
 .idea/
 .vscode/
 *.swp
+*~
+
+# Local Docker Compose overrides
+docker-compose.override.yml

@@ -13,7 +13,12 @@ def _matches_metadata_filter(
     *,
     filenames: set[str] | None,
     sections: set[str] | None,
+    user_ids: set[str] | None = None,
 ) -> bool:
+    if user_ids:
+        uid = metadata.get("user_id")
+        if not uid or str(uid) not in user_ids:
+            return False
     if filenames:
         file_name = metadata.get("file_name")
         if not file_name or str(file_name) not in filenames:
@@ -30,6 +35,7 @@ def load_nodes_from_chroma(
     *,
     filenames: list[str] | None = None,
     sections: list[str] | None = None,
+    user_id: str | None = None,
 ) -> list[Any]:
     """Materialize TextNodes from Chroma for BM25 / reranking."""
     from llama_index.core.schema import TextNode
@@ -49,6 +55,7 @@ def load_nodes_from_chroma(
 
     filename_set = {n.strip() for n in (filenames or []) if n and n.strip()} or None
     section_set = {s.strip() for s in (sections or []) if s and s.strip()} or None
+    user_set = {user_id.strip()} if user_id and user_id.strip() else None
 
     nodes: list[Any] = []
     for node_id, text, meta in zip(ids, documents, metadatas, strict=False):
@@ -59,6 +66,7 @@ def load_nodes_from_chroma(
             metadata,
             filenames=filename_set,
             sections=section_set,
+            user_ids=user_set,
         ):
             continue
         nodes.append(
@@ -71,13 +79,16 @@ def load_nodes_from_chroma(
     return nodes
 
 
-def parse_filter_targets(filters: Any | None) -> tuple[list[str] | None, list[str] | None]:
-    """Extract filename and section targets from LlamaIndex MetadataFilters."""
+def parse_filter_targets(
+    filters: Any | None,
+) -> tuple[list[str] | None, list[str] | None, str | None]:
+    """Extract filename, section, and user_id targets from MetadataFilters."""
     if filters is None:
-        return None, None
+        return None, None, None
 
     filenames: set[str] = set()
     sections: set[str] = set()
+    user_ids: set[str] = set()
 
     def walk(node: Any) -> None:
         if node is None:
@@ -93,6 +104,9 @@ def parse_filter_targets(filters: Any | None) -> tuple[list[str] | None, list[st
             filenames.add(str(value))
         elif key == "section_title" and value:
             sections.add(str(value))
+        elif key == "user_id" and value:
+            user_ids.add(str(value))
 
     walk(filters)
-    return (sorted(filenames) or None, sorted(sections) or None)
+    tenant = sorted(user_ids)[0] if user_ids else None
+    return (sorted(filenames) or None, sorted(sections) or None, tenant)

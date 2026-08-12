@@ -33,7 +33,7 @@ def hybrid_retrieve(
     filters: Any | None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Retrieve using vector search, BM25, or RRF-hybrid fusion."""
-    filenames, sections = parse_filter_targets(filters)
+    filenames, sections, tenant_user_id = parse_filter_targets(filters)
     trace: dict[str, Any] = {
         "method": "vector_only",
         "vector_count": 0,
@@ -51,6 +51,7 @@ def hybrid_retrieve(
         top_k=top_k,
         filenames=filenames,
         sections=sections,
+        user_id=tenant_user_id,
     )
     trace["bm25_count"] = len(bm25_results)
 

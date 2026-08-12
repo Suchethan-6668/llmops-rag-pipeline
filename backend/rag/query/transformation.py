@@ -63,6 +63,13 @@ def _generate_hyde_passage(understanding: QueryUnderstanding) -> str | None:
 
 def transform_query(understanding: QueryUnderstanding) -> QueryTransformation:
     """Produce multiple retrieval queries from the understood user question."""
+    if understanding.skips_retrieval:
+        return QueryTransformation(
+            retrieval_queries=[],
+            hyde_passage=None,
+            method="skipped_non_rag",
+        )
+
     queries: list[str] = [understanding.original_query]
 
     keyword_variant = _keyword_query(understanding)

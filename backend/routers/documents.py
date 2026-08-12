@@ -13,6 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.config import settings
 from backend.db.models import Document, User
 from backend.db.session import get_db
+from backend.instrumentation import (
+    annotate_openinference_span,
+    attach_current_otel_context,
+    get_tracer,
+)
 from backend.rate_limit import limiter
 from backend.rag_engine import get_rag_engine
 from backend.schemas.documents import (
@@ -116,13 +121,37 @@ async def upload_document(
 
     collection = settings.user_chroma_collection(user_id_str)
     logger.info("Indexing '%s' for user %s…", filename, user_id_str)
+    tracer = get_tracer()
     try:
-        result = await asyncio.to_thread(
-            get_rag_engine().ingest_file,
-            str(dest),
-            user_id_str,
-            force=force,
-        )
+        with tracer.start_as_current_span("llmops.ingest") as span:
+            span.set_attribute("user_id", user_id_str)
+            span.set_attribute("document.filename", filename)
+            span.set_attribute("document.force", bool(force))
+            annotate_openinference_span(
+                span, kind="CHAIN", input_value=filename
+            )
+            result = await asyncio.to_thread(
+                attach_current_otel_context(
+                    lambda: get_rag_engine().ingest_file(
+                        str(dest),
+                        user_id_str,
+                        force=force,
+                    )
+                )
+            )
+            span.set_attribute("document.status", str(result.get("status") or ""))
+            span.set_attribute(
+                "document.chunks_added", int(result.get("chunks_added") or 0)
+            )
+            chunks = int(result.get("chunks_added") or 0)
+            annotate_openinference_span(
+                span,
+                kind="CHAIN",
+                output_value=(
+                    f"status={result.get('status') or ''} chunks_added={chunks}"
+                ),
+                status_ok=True,
+            )
     except Exception as exc:  # noqa: BLE001
         dest.unlink(missing_ok=True)
         logger.exception("Failed to index uploaded file.")

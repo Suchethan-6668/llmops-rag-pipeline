@@ -2,9 +2,14 @@
 
 Production-style **Advanced RAG** stack: FastAPI backend, React frontend, 10-step retrieval pipeline, Arize Phoenix tracing, and Ragas evaluation.
 
+Deep architectural guide (FastAPI): `[backend_deep_dive_fastapi.md](./backend_deep_dive_fastapi.md)`  
+(Spring AI port guide: `[backend_deep_dive.md](./backend_deep_dive.md)`)  
+**Run / test / Docker guide:** `[DOCKER.md](./DOCKER.md)`
+
 ```
 .
 ├── backend/
+│   ├── Dockerfile        # exclusive API image (build from repo root)
 │   ├── rag/              # Advanced RAG modules (ingestion → validation)
 │   │   ├── ingestion/    # Phase 1: load, validate, chunk
 │   │   ├── metadata/     # Phase 1: document & chunk metadata
@@ -14,12 +19,45 @@ Production-style **Advanced RAG** stack: FastAPI backend, React frontend, 10-ste
 │   ├── routers/          # FastAPI routes
 │   ├── db/               # PostgreSQL models + Alembic migrations
 │   └── rag_engine.py     # Orchestrates the full pipeline
-├── frontend/             # React + Vite UI
+├── frontend/             # React UI + exclusive Dockerfile (build from frontend/)
 ├── evaluation/           # Ragas offline eval harness
 ├── data/                 # uploads, chroma, phoenix (git-ignored)
-├── run.sh                # start backend + frontend
+├── docker-compose.yml    # optional local full stack only
+├── run.sh                # local start backend + frontend
 └── stop.sh
 ```
+
+## Quick start (Docker)
+
+Independent images (recommended for cloud):
+
+```bash
+# Backend only
+docker build -f backend/Dockerfile -t llmops-backend:latest .
+
+# Frontend only (point at your deployed API)
+docker build -f frontend/Dockerfile -t llmops-frontend:latest \
+  --build-arg VITE_BACKEND_URL=https://YOUR_API_HOST \
+  ./frontend
+```
+
+Local all-in-one:
+
+```bash
+cp .env.example .env   # set GEMINI_API_KEY or GOOGLE_API_KEY
+docker compose up --build
+```
+
+
+| Service | URL                                                      |
+| ------- | -------------------------------------------------------- |
+| UI      | [http://localhost:8501](http://localhost:8501)           |
+| API     | [http://localhost:8000](http://localhost:8000)           |
+| Docs    | [http://localhost:8000/docs](http://localhost:8000/docs) |
+| Phoenix | [http://localhost:6006](http://localhost:6006)           |
+
+
+Full split-cloud + smoke tests: `[DOCKER.md](./DOCKER.md)`.
 
 ## Architecture
 
@@ -37,18 +75,20 @@ Production-style **Advanced RAG** stack: FastAPI backend, React frontend, 10-ste
 
 Every chat message runs through this pipeline:
 
-| Step | Name | Module | Description |
-|------|------|--------|-------------|
-| 1 | **Ingestion** | `rag/ingestion/` | PDF (PyMuPDF), Markdown, TXT loading; garbled-text detection |
-| 2 | **Metadata** | `rag/metadata/` | Title, keywords, summary, per-chunk metadata → Chroma + PostgreSQL |
-| 3 | **Query understanding** | `rag/query/` | Intent classification + keyword/entity extraction |
-| 4 | **Query transformation** | `rag/query/` | Multi-query expansion; optional HyDE |
-| 5 | **Query routing** | `rag/query/` | Route to relevant documents via metadata scoring |
-| 6 | **Hybrid retrieval** | `rag/retrieval/` | Dense (Chroma) + sparse (BM25) fused with RRF |
-| 7 | **Reranking** | `rag/retrieval/` | FlashRank cross-encoder reranking |
-| 8 | **Context compression** | `rag/generation/` | Dedupe + extractive sentence compression |
-| 9 | **Prompt construction** | `rag/generation/` | Intent-aware prompt templates |
-| 10 | **Validation** | `rag/generation/` | Faithfulness/relevance gates; Phoenix span attributes |
+
+| Step | Name                     | Module            | Description                                                                                                                     |
+| ---- | ------------------------ | ----------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | **Ingestion**            | `rag/ingestion/`  | PDF (PyMuPDF), Markdown, TXT loading; garbled-text detection; SHA-256 dedup; `CHUNKING_STRATEGY` = sentence / recursive / token |
+| 2    | **Metadata**             | `rag/metadata/`   | Title, keywords, summary, per-chunk metadata → Chroma + PostgreSQL; `user_id` stamped on every chunk                            |
+| 3    | **Query understanding**  | `rag/query/`      | Intent classification (incl. chitchat / out_of_scope short-circuit) + keyword/entity extraction                                 |
+| 4    | **Query transformation** | `rag/query/`      | Multi-query expansion; optional HyDE (`QUERY_USE_HYDE`)                                                                         |
+| 5    | **Query routing**        | `rag/query/`      | Per-user Chroma collection + metadata scoring; defense-in-depth `user_id` metadata filter                                       |
+| 6    | **Hybrid retrieval**     | `rag/retrieval/`  | Dense (Chroma) + sparse (BM25) fused with RRF                                                                                   |
+| 7    | **Reranking**            | `rag/retrieval/`  | FlashRank cross-encoder (always when enabled)                                                                                   |
+| 8    | **Context compression**  | `rag/generation/` | Dedupe + extractive sentence compression                                                                                        |
+| 9    | **Prompt construction**  | `rag/generation/` | Intent-aware prompt templates + chat history                                                                                    |
+| 10   | **Validation**           | `rag/generation/` | Faithfulness/relevance gates + empty-context guard; Phoenix span attributes; offline Ragas                                      |
+
 
 ```
 Upload → [1 Ingestion] → [2 Metadata] → ChromaDB + PostgreSQL
@@ -124,14 +164,16 @@ cd frontend && npm install && cd ..
 
 Copy `.env.example` → `.env`. Key variables:
 
-| Variable | Required | Purpose |
-|----------|----------|---------|
-| `GEMINI_API_KEY` | Yes | Gemini LLM + embeddings |
-| `DATABASE_URL` | Yes | PostgreSQL (`postgresql+asyncpg://...`) |
-| `AUTH_REQUIRED` | No | `false` = skip login for local dev (default backend) |
-| `VITE_SUPABASE_URL` | Auth only | Supabase project URL (frontend) |
-| `VITE_SUPABASE_ANON_KEY` | Auth only | Supabase anon key (frontend) |
-| `SUPABASE_URL` | Auth only | Same URL (backend JWT verification) |
+
+| Variable                 | Required  | Purpose                                              |
+| ------------------------ | --------- | ---------------------------------------------------- |
+| `GEMINI_API_KEY`         | Yes       | Gemini LLM + embeddings                              |
+| `DATABASE_URL`           | Yes       | PostgreSQL (`postgresql+asyncpg://...`)              |
+| `AUTH_REQUIRED`          | No        | `false` = skip login for local dev (default backend) |
+| `VITE_SUPABASE_URL`      | Auth only | Supabase project URL (frontend)                      |
+| `VITE_SUPABASE_ANON_KEY` | Auth only | Supabase anon key (frontend)                         |
+| `SUPABASE_URL`           | Auth only | Same URL (backend JWT verification)                  |
+
 
 ### Local dev without login
 
@@ -174,12 +216,14 @@ chmod +x run.sh stop.sh   # first time only
 ./run.sh                  # migrations + API :8000, UI :8501, Phoenix :6006
 ```
 
-| Service | URL |
-|---------|-----|
-| UI | http://localhost:8501 |
-| API | http://localhost:8000 |
-| API docs | http://localhost:8000/docs |
-| Phoenix | http://localhost:6006 |
+
+| Service  | URL                                                      |
+| -------- | -------------------------------------------------------- |
+| UI       | [http://localhost:8501](http://localhost:8501)           |
+| API      | [http://localhost:8000](http://localhost:8000)           |
+| API docs | [http://localhost:8000/docs](http://localhost:8000/docs) |
+| Phoenix  | [http://localhost:6006](http://localhost:6006)           |
+
 
 Stop: `./stop.sh` or `Ctrl+C`.
 
@@ -200,15 +244,17 @@ Deploy: run `alembic upgrade head` once per release before starting new app inst
 
 ## API
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/health` | Health + index status |
-| GET/POST | `/threads` | List / create chats |
-| GET/POST | `/threads/{id}/messages` | Messages / RAG chat |
-| GET | `/documents` | List indexed files (includes metadata) |
-| POST | `/documents/upload` | Upload + index |
-| DELETE | `/documents/{id}` | Remove a document |
-| DELETE | `/account` | Delete account (auth required) |
+
+| Method   | Path                     | Purpose                                |
+| -------- | ------------------------ | -------------------------------------- |
+| GET      | `/health`                | Health + index status                  |
+| GET/POST | `/threads`               | List / create chats                    |
+| GET/POST | `/threads/{id}/messages` | Messages / RAG chat                    |
+| GET      | `/documents`             | List indexed files (includes metadata) |
+| POST     | `/documents/upload`      | Upload + index                         |
+| DELETE   | `/documents/{id}`        | Remove a document                      |
+| DELETE   | `/account`               | Delete account (auth required)         |
+
 
 ### Chat response fields
 
@@ -238,12 +284,14 @@ Deploy: run `alembic upgrade head` once per release before starting new app inst
 
 `/documents/upload` fingerprints every file with SHA-256. Response `status`:
 
-| Situation | `status` | Behavior |
-|-----------|----------|----------|
-| Same name, identical content | `unchanged` | Skipped — no re-embedding |
-| Same name, edited content | `reindexed` | Old chunks replaced |
-| New name, identical content | `duplicate` | Held — returns `duplicate_of` |
-| Brand-new document | `indexed` | Indexed normally |
+
+| Situation                    | `status`    | Behavior                      |
+| ---------------------------- | ----------- | ----------------------------- |
+| Same name, identical content | `unchanged` | Skipped — no re-embedding     |
+| Same name, edited content    | `reindexed` | Old chunks replaced           |
+| New name, identical content  | `duplicate` | Held — returns `duplicate_of` |
+| Brand-new document           | `indexed`   | Indexed normally              |
+
 
 Re-send with `force=true` to index a held duplicate.
 
@@ -260,15 +308,18 @@ Upload a relevant document first. Reports are written to `evaluation/results/`.
 
 ## Tech stack
 
-| Layer | Technology |
-|-------|------------|
-| API | FastAPI, Uvicorn, SQLAlchemy (async), Alembic |
-| RAG | LlamaIndex, ChromaDB, Google Gemini |
-| Sparse retrieval | rank-bm25 |
-| Reranking | FlashRank |
-| PDF parsing | PyMuPDF |
-| Database | PostgreSQL |
-| Auth | Supabase (JWT / JWKS) |
-| Frontend | React, Vite, TanStack Query |
-| Tracing | Arize Phoenix, OpenTelemetry |
-| Eval | Ragas, langchain-google-genai |
+
+| Layer            | Technology                                    |
+| ---------------- | --------------------------------------------- |
+| API              | FastAPI, Uvicorn, SQLAlchemy (async), Alembic |
+| RAG              | LlamaIndex, ChromaDB, Google Gemini           |
+| Sparse retrieval | rank-bm25                                     |
+| Reranking        | FlashRank                                     |
+| PDF parsing      | PyMuPDF                                       |
+| Database         | PostgreSQL                                    |
+| Auth             | Supabase (JWT / JWKS)                         |
+| Frontend         | React, Vite, TanStack Query                   |
+| Tracing          | Arize Phoenix, OpenTelemetry                  |
+| Eval             | Ragas, langchain-google-genai                 |
+
+

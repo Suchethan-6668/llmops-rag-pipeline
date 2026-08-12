@@ -65,11 +65,13 @@ def rerank_nodes(
     if not nodes:
         return [], trace
 
-    if not settings.rerank_enabled or len(nodes) <= top_k:
+    if not settings.rerank_enabled:
         trace["method"] = "skipped"
-        trace["reason"] = "disabled_or_few_candidates"
+        trace["reason"] = "disabled"
         return nodes[:top_k], trace
 
+    # Always cross-encode when enabled — even if candidates already fit top_k —
+    # so small candidate sets still get relevance reordering.
     ranker = _get_ranker()
     if ranker is None:
         trace["reason"] = "ranker_unavailable"

@@ -80,6 +80,13 @@ def route_query(
     user_selected_filenames: list[str] | None = None,
 ) -> RouteDecision:
     """Route a query to the most relevant documents using Phase 1 metadata."""
+    if understanding.skips_retrieval:
+        return RouteDecision(
+            search_all=False,
+            confidence=1.0,
+            reason=f"non_rag_intent:{understanding.intent.value}",
+        )
+
     if user_selected_filenames:
         names = sorted({n.strip() for n in user_selected_filenames if n and n.strip()})
         return RouteDecision(

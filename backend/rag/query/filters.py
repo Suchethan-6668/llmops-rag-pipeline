@@ -9,8 +9,13 @@ def build_metadata_filters(
     *,
     filenames: list[str] | None = None,
     sections: list[str] | None = None,
+    user_id: str | None = None,
 ) -> Any | None:
-    """Combine filename and optional section filters for vector retrieval."""
+    """Combine tenant, filename, and optional section filters for vector retrieval.
+
+    ``user_id`` is always AND-ed when provided (defense-in-depth on top of
+    per-user Chroma collections).
+    """
     from llama_index.core.vector_stores import (
         FilterCondition,
         FilterOperator,
@@ -20,59 +25,57 @@ def build_metadata_filters(
 
     names = sorted({n.strip() for n in (filenames or []) if n and n.strip()})
     section_names = sorted({s.strip() for s in (sections or []) if s and s.strip()})
+    tenant = (user_id or "").strip() or None
 
-    filters: list[MetadataFilter] = []
+    groups: list[Any] = []
 
-    if len(names) == 1:
-        filters.append(
-            MetadataFilter(key="file_name", value=names[0], operator=FilterOperator.EQ)
-        )
-    elif len(names) > 1:
-        filters.extend(
-            MetadataFilter(key="file_name", value=name, operator=FilterOperator.EQ)
-            for name in names
-        )
-
-    if len(section_names) == 1:
-        filters.append(
-            MetadataFilter(
-                key="section_title",
-                value=section_names[0],
-                operator=FilterOperator.EQ,
+    if tenant:
+        groups.append(
+            MetadataFilters(
+                filters=[
+                    MetadataFilter(
+                        key="user_id",
+                        value=tenant,
+                        operator=FilterOperator.EQ,
+                    )
+                ]
             )
         )
-    elif len(section_names) > 1:
-        filters.extend(
-            MetadataFilter(
-                key="section_title", value=section, operator=FilterOperator.EQ
-            )
-            for section in section_names
-        )
 
-    if not filters:
-        return None
-
-    if len(filters) == 1:
-        return MetadataFilters(filters=filters)
-
-    # Filename OR-group combined with section OR-group via AND when both present.
-    if names and section_names:
+    if names:
         name_filters = [
             MetadataFilter(key="file_name", value=name, operator=FilterOperator.EQ)
             for name in names
         ]
+        groups.append(
+            MetadataFilters(
+                filters=name_filters,
+                condition=FilterCondition.OR if len(name_filters) > 1 else FilterCondition.AND,
+            )
+        )
+
+    if section_names:
         section_filters = [
             MetadataFilter(
-                key="section_title", value=section, operator=FilterOperator.EQ
+                key="section_title",
+                value=section,
+                operator=FilterOperator.EQ,
             )
             for section in section_names
         ]
-        return MetadataFilters(
-            filters=[
-                MetadataFilters(filters=name_filters, condition=FilterCondition.OR),
-                MetadataFilters(filters=section_filters, condition=FilterCondition.OR),
-            ],
-            condition=FilterCondition.AND,
+        groups.append(
+            MetadataFilters(
+                filters=section_filters,
+                condition=(
+                    FilterCondition.OR if len(section_filters) > 1 else FilterCondition.AND
+                ),
+            )
         )
 
-    return MetadataFilters(filters=filters, condition=FilterCondition.OR)
+    if not groups:
+        return None
+
+    if len(groups) == 1:
+        return groups[0]
+
+    return MetadataFilters(filters=groups, condition=FilterCondition.AND)

@@ -6,13 +6,17 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from opentelemetry import trace
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import settings
 from backend.db.models import Document, Message, Thread, User
 from backend.db.session import get_db
+from backend.instrumentation import (
+    annotate_openinference_span,
+    attach_current_otel_context,
+    get_tracer,
+)
 from backend.rate_limit import limiter
 from backend.rag_engine import get_rag_engine
 from backend.schemas.threads import (
@@ -153,11 +157,6 @@ async def send_message(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MessageCreateResponse:
-    span = trace.get_current_span()
-    if span.is_recording():
-        span.set_attribute("user_id", str(current_user.id))
-        span.set_attribute("thread_id", str(thread_id))
-
     thread = await _get_owned_thread(thread_id, current_user, db)
 
     history: list[Message] = []
@@ -192,14 +191,39 @@ async def send_message(
         document_filenames = [doc.filename for doc in docs]
 
     user_id_str = str(current_user.id)
+    tracer = get_tracer()
     try:
-        result = await asyncio.to_thread(
-            get_rag_engine().query,
-            rag_question,
-            payload.top_k,
-            user_id_str,
-            document_filenames,
-        )
+        with tracer.start_as_current_span("llmops.chat") as span:
+            span.set_attribute("user_id", user_id_str)
+            span.set_attribute("thread_id", str(thread_id))
+            span.set_attribute("rag.top_k", int(payload.top_k or settings.top_k_retrieval))
+            span.set_attribute("rag.use_history", bool(payload.use_history))
+            if document_filenames:
+                span.set_attribute("rag.document_count", len(document_filenames))
+            annotate_openinference_span(
+                span, kind="CHAIN", input_value=rag_question or question
+            )
+
+            result = await asyncio.to_thread(
+                attach_current_otel_context(
+                    lambda: get_rag_engine().query(
+                        rag_question,
+                        payload.top_k,
+                        user_id_str,
+                        document_filenames,
+                    )
+                )
+            )
+            intent = ((result.get("query_trace") or {}).get("intent")) or ""
+            if intent:
+                span.set_attribute("rag.intent", str(intent))
+            span.set_attribute("rag.source_count", int(result.get("source_count") or 0))
+            annotate_openinference_span(
+                span,
+                kind="CHAIN",
+                output_value=str(result.get("answer") or ""),
+                status_ok=True,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001

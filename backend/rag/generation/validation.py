@@ -67,7 +67,40 @@ def _faithfulness_heuristic(answer: str, contexts: list[str]) -> float:
 
 def _relevance_heuristic(question: str, answer: str) -> float:
     """Fraction of question keywords addressed in the answer."""
-    question_tokens = _tokenize(question)
+    # Drop ultra-common function words so relevance isn't inflated.
+    stop = {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "to",
+        "of",
+        "in",
+        "on",
+        "for",
+        "is",
+        "are",
+        "was",
+        "were",
+        "what",
+        "which",
+        "who",
+        "how",
+        "why",
+        "when",
+        "where",
+        "do",
+        "does",
+        "did",
+        "can",
+        "could",
+        "please",
+        "tell",
+        "me",
+        "about",
+    }
+    question_tokens = {t for t in _tokenize(question) if t not in stop and len(t) > 2}
     if not question_tokens:
         return 1.0
 
@@ -86,15 +119,59 @@ def _sentence_grounding_check(answer: str, contexts: list[str]) -> list[str]:
     for ctx in contexts:
         context_tokens |= _tokenize(ctx)
 
+    min_grounding = settings.validation_min_sentence_grounding
     for sentence in _split_sentences(answer):
         sent_tokens = _tokenize(sentence)
         if not sent_tokens:
             continue
         overlap = len(sent_tokens & context_tokens) / len(sent_tokens)
-        if overlap < 0.2:
+        if overlap < min_grounding:
             warnings.append(f"Low grounding: '{sentence[:80]}…'")
 
     return warnings[:3]
+
+
+def _empty_context_guard(answer: str, contexts: list[str]) -> ValidationResult | None:
+    """Fail closed when the model answered without any retrieved context."""
+    if contexts:
+        return None
+    stripped = (answer or "").strip()
+    if not stripped:
+        return ValidationResult(
+            passed=False,
+            faithfulness_score=0.0,
+            relevance_score=0.0,
+            method="empty_context_guard",
+            warnings=["No retrieved context and empty answer."],
+        )
+    # Allow explicit "I don't know" style refusals without punishing them.
+    lowered = stripped.lower()
+    if any(
+        phrase in lowered
+        for phrase in (
+            "could not find",
+            "don't know",
+            "do not know",
+            "not enough information",
+            "no documents",
+            "indexed documents",
+        )
+    ):
+        return ValidationResult(
+            passed=True,
+            faithfulness_score=1.0,
+            relevance_score=1.0,
+            method="empty_context_refusal",
+            warnings=[],
+            action_taken="none",
+        )
+    return ValidationResult(
+        passed=False,
+        faithfulness_score=0.0,
+        relevance_score=0.0,
+        method="empty_context_guard",
+        warnings=["Answer produced without retrieved context."],
+    )
 
 
 def _llm_faithfulness_check(question: str, answer: str, contexts: list[str]) -> float | None:
@@ -136,6 +213,10 @@ def validate_response(
             action_taken="skipped",
         )
 
+    empty_guard = _empty_context_guard(answer, contexts)
+    if empty_guard is not None:
+        return empty_guard
+
     faithfulness = _faithfulness_heuristic(answer, contexts)
     relevance = _relevance_heuristic(question, answer)
     method = "heuristic"
@@ -147,9 +228,12 @@ def validate_response(
             faithfulness = (faithfulness + llm_score) / 2.0
             method = "heuristic+llm"
 
+    # Sentence-level grounding failures count against the pass gate when severe.
+    severe_ungrounded = len(warnings) >= 2
     passed = (
         faithfulness >= settings.validation_min_faithfulness
         and relevance >= settings.validation_min_relevance
+        and not severe_ungrounded
     )
 
     if not passed:
@@ -163,6 +247,8 @@ def validate_response(
                 f"Relevance {relevance:.2f} below threshold "
                 f"{settings.validation_min_relevance:.2f}"
             )
+        if severe_ungrounded:
+            warnings.append("Multiple sentences failed grounding checks.")
 
     return ValidationResult(
         passed=passed,

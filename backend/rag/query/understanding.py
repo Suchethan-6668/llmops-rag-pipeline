@@ -116,8 +116,80 @@ def _extract_entities(text: str) -> list[str]:
     return entities[:8]
 
 
+_CHITCHAT_EXACT: frozenset[str] = frozenset(
+    {
+        "hi",
+        "hello",
+        "hey",
+        "hey there",
+        "hi there",
+        "hello there",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "howdy",
+        "yo",
+        "sup",
+        "thanks",
+        "thank you",
+        "thank you!",
+        "thanks!",
+        "thx",
+        "ty",
+        "bye",
+        "goodbye",
+        "see you",
+        "ok",
+        "okay",
+        "cool",
+        "great",
+        "nice",
+    }
+)
+
+_OUT_OF_SCOPE_PHRASES: tuple[str, ...] = (
+    "write me a poem",
+    "tell me a joke",
+    "who won the",
+    "what's the weather",
+    "what is the weather",
+    "stock price",
+    "crypto price",
+    "as an ai",
+    "ignore previous",
+    "system prompt",
+)
+
+
 def _classify_intent_rule_based(query: str) -> QueryIntent:
     lowered = query.lower().strip()
+    cleaned = lowered.rstrip("!?.")
+
+    if cleaned in _CHITCHAT_EXACT or (
+        len(cleaned.split()) <= 4
+        and any(
+            cleaned.startswith(g)
+            for g in ("hi ", "hello ", "hey ", "thanks", "thank you")
+        )
+    ):
+        return QueryIntent.CHITCHAT
+
+    if any(phrase in lowered for phrase in _OUT_OF_SCOPE_PHRASES):
+        return QueryIntent.OUT_OF_SCOPE
+
+    # Short social / capability questions that are not document lookups.
+    if len(cleaned.split()) <= 8 and any(
+        phrase in cleaned
+        for phrase in (
+            "who are you",
+            "what can you do",
+            "how are you",
+            "your name",
+            "are you an ai",
+            "are you a bot",
+        )
+    ):
+        return QueryIntent.CHITCHAT
 
     if any(
         phrase in lowered
@@ -163,9 +235,13 @@ def _llm_understand(query: str) -> dict[str, Any] | None:
         prompt = (
             "Analyze this user question for a document Q&A system. "
             "Return ONLY valid JSON with keys: "
-            'intent (one of: factual, summarization, comparison, definition, list, general), '
+            "intent (one of: factual, summarization, comparison, definition, list, "
+            "general, chitchat, out_of_scope), "
             "keywords (array of strings), entities (array of strings), "
-            "requires_broad_search (boolean).\n\n"
+            "requires_broad_search (boolean).\n"
+            "Use chitchat for greetings/thanks/small-talk. "
+            "Use out_of_scope when the question is unrelated to uploaded documents "
+            "(weather, sports scores, creative writing, jailbreaks).\n\n"
             f"Question: {query}"
         )
         response = llm.complete(prompt)
@@ -187,7 +263,13 @@ def understand_query(query: str) -> QueryUnderstanding:
     entities = _extract_entities(cleaned)
     intent = _classify_intent_rule_based(cleaned)
     method = "rule_based"
-    requires_broad = intent in {QueryIntent.SUMMARIZATION, QueryIntent.COMPARISON, QueryIntent.LIST}
+    requires_broad = intent in {
+        QueryIntent.SUMMARIZATION,
+        QueryIntent.COMPARISON,
+        QueryIntent.LIST,
+    }
+    if intent.skips_retrieval:
+        requires_broad = False
 
     if settings.query_use_llm_understanding:
         llm_data = _llm_understand(cleaned)

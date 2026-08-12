@@ -58,6 +58,7 @@ class BM25Index:
         top_k: int,
         filenames: list[str] | None = None,
         sections: list[str] | None = None,
+        user_id: str | None = None,
     ) -> list[Any]:
         from llama_index.core.schema import NodeWithScore
 
@@ -74,6 +75,7 @@ class BM25Index:
             raw_scores = self._bm25.get_scores(query_tokens)
             filename_set = {n.strip() for n in (filenames or []) if n and n.strip()} or None
             section_set = {s.strip() for s in (sections or []) if s and s.strip()} or None
+            user_set = {user_id.strip()} if user_id and user_id.strip() else None
 
             scored: list[tuple[float, Any]] = []
             for score, node in zip(raw_scores, self._nodes, strict=False):
@@ -84,6 +86,7 @@ class BM25Index:
                     metadata,
                     filenames=filename_set,
                     sections=section_set,
+                    user_ids=user_set,
                 ):
                     continue
                 scored.append((float(score), node))

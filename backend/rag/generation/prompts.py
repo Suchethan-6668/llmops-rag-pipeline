@@ -43,7 +43,34 @@ _INTENT_INSTRUCTIONS: dict[QueryIntent, str] = {
     QueryIntent.GENERAL: (
         "Answer the question thoroughly using only the provided context."
     ),
+    QueryIntent.CHITCHAT: (
+        "Respond briefly and politely. Do not invent document facts."
+    ),
+    QueryIntent.OUT_OF_SCOPE: (
+        "Explain that you only answer questions grounded in the user's uploaded "
+        "documents, and invite them to ask about those documents."
+    ),
 }
+
+_NON_RAG_REPLIES: dict[QueryIntent, str] = {
+    QueryIntent.CHITCHAT: (
+        "Hello! I can help you ask questions about your uploaded documents. "
+        "Upload a file or pick a chat topic whenever you're ready."
+    ),
+    QueryIntent.OUT_OF_SCOPE: (
+        "That question is outside what I can answer from your indexed documents. "
+        "Ask something about an uploaded PDF, Markdown, or text file and I'll "
+        "ground the answer in that material."
+    ),
+}
+
+
+def non_rag_reply(intent: QueryIntent) -> str:
+    """Deterministic reply for intents that skip retrieval."""
+    return _NON_RAG_REPLIES.get(
+        intent,
+        _NON_RAG_REPLIES[QueryIntent.OUT_OF_SCOPE],
+    )
 
 
 def get_intent_instruction(intent: QueryIntent) -> str:

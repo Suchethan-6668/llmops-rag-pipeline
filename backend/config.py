@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     )
     chunk_size: int = Field(default=512, alias="CHUNK_SIZE")
     chunk_overlap: int = Field(default=50, alias="CHUNK_OVERLAP")
+    chunking_strategy: str = Field(default="sentence", alias="CHUNKING_STRATEGY")
     top_k_retrieval: int = Field(default=4, alias="TOP_K_RETRIEVAL")
     embed_batch_size: int = Field(default=16, alias="EMBED_BATCH_SIZE")
     embed_batch_delay: float = Field(default=1.0, alias="EMBED_BATCH_DELAY")
@@ -137,7 +138,7 @@ class Settings(BaseSettings):
         default=3, alias="HYBRID_CANDIDATE_MULTIPLIER"
     )
     rerank_enabled: bool = Field(default=True, alias="RERANK_ENABLED")
-    rerank_model: str = Field(default="ms-marco-MiniLM-L-6-v2", alias="RERANK_MODEL")
+    rerank_model: str = Field(default="ms-marco-TinyBERT-L-2-v2", alias="RERANK_MODEL")
     rerank_max_length: int = Field(default=512, alias="RERANK_MAX_LENGTH")
     # Phase 4: Context compression, prompt construction, validation
     generation_pipeline_enabled: bool = Field(
@@ -152,14 +153,17 @@ class Settings(BaseSettings):
     )
     validation_enabled: bool = Field(default=True, alias="VALIDATION_ENABLED")
     validation_min_faithfulness: float = Field(
-        default=0.25, alias="VALIDATION_MIN_FAITHFULNESS"
+        default=0.35, alias="VALIDATION_MIN_FAITHFULNESS"
     )
     validation_min_relevance: float = Field(
-        default=0.15, alias="VALIDATION_MIN_RELEVANCE"
+        default=0.20, alias="VALIDATION_MIN_RELEVANCE"
     )
     validation_use_llm: bool = Field(default=False, alias="VALIDATION_USE_LLM")
     validation_fail_action: str = Field(
         default="disclaimer", alias="VALIDATION_FAIL_ACTION"
+    )
+    validation_min_sentence_grounding: float = Field(
+        default=0.25, alias="VALIDATION_MIN_SENTENCE_GROUNDING"
     )
 
     @property
