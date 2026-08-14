@@ -87,7 +87,7 @@ Every chat message runs through this pipeline:
 | 7    | **Reranking**            | `rag/retrieval/`  | FlashRank cross-encoder (always when enabled)                                                                                   |
 | 8    | **Context compression**  | `rag/generation/` | Dedupe + extractive sentence compression                                                                                        |
 | 9    | **Prompt construction**  | `rag/generation/` | Intent-aware prompt templates + chat history                                                                                    |
-| 10   | **Validation**           | `rag/generation/` | Faithfulness/relevance gates + empty-context guard; Phoenix span attributes; offline Ragas                                      |
+| 10   | **Validation**           | `rag/generation/` | Faithfulness/relevance gates + empty-context guard; Phoenix span attributes; Ragas offline via `/evaluation/ragas/*` |
 
 
 ```
@@ -107,7 +107,7 @@ User question → [3 Understand] → [4 Transform] → [5 Route]
 - **Conversational RAG** — threaded chat with optional history and document scoping
 - **Supabase Auth** — email/password signup, login, password reset (optional; skippable for local dev)
 - **Observability** — embedded Arize Phoenix UI with OpenTelemetry tracing
-- **Offline evaluation** — Ragas harness (Faithfulness, Answer Relevance)
+- **Offline evaluation** — Ragas API endpoints + CLI harness (Faithfulness, Answer Relevance, hallucination risk)
 - **API traceability** — every chat response includes `query_trace` and `validation` metadata
 
 ## Setup
@@ -297,11 +297,43 @@ Re-send with `force=true` to index a held duplicate.
 
 ## Evaluation
 
-Offline Ragas eval against the live API:
+Ragas measures answer quality offline using **Faithfulness** (grounding in retrieved contexts — primary hallucination signal) and **Answer Relevance**. It is **not** on the live chat hot path (latency/cost); use Step 10 heuristics for per-request gates.
+
+### API (FastAPI)
+
+With the backend running and a relevant document indexed:
+
+```bash
+# Full seed dataset (evaluation/test_dataset.json)
+curl -s -X POST http://localhost:8000/evaluation/ragas/run \
+  -H "Content-Type: application/json" \
+  -d '{"write_report": true}' | jq
+
+# Single question — run RAG then score with Ragas
+curl -s -X POST http://localhost:8000/evaluation/ragas/score \
+  -H "Content-Type: application/json" \
+  -d '{"question":"What is multi-head attention?","run_rag": true}' | jq
+```
+
+Responses include `hallucination.hallucination_risk` (`low` / `medium` / `high`) derived from aggregate **faithfulness**. Low faithfulness means the answer contains claims not supported by retrieved chunks — a common hallucination pattern.
+
+OpenAPI docs: [http://localhost:8000/docs](http://localhost:8000/docs) → **evaluation** tag.
+
+Set `EVALUATION_ENABLED=false` to disable endpoints in production. Rate limits: `3/hour` (dataset run), `20/hour` (single score).
+
+### CLI
+
+In-process (default — uses RAG engine directly, no HTTP):
 
 ```bash
 source .venv/bin/activate
 AUTH_REQUIRED=false python -m evaluation.eval_pipeline
+```
+
+HTTP mode (legacy — hits live API like an external client):
+
+```bash
+EVAL_USE_HTTP=true AUTH_REQUIRED=false python -m evaluation.eval_pipeline
 ```
 
 Upload a relevant document first. Reports are written to `evaluation/results/`.

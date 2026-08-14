@@ -102,6 +102,7 @@ HTTP → CORSMiddleware → SlowAPIMiddleware → route handler
 | `routers/threads.py` | `/threads` | Chat threads + RAG message send |
 | `routers/documents.py` | `/documents` | List / upload / delete |
 | `routers/account.py` | `/account` | Delete authenticated account |
+| `routers/evaluation.py` | `/evaluation` | Ragas offline eval (`/ragas/run`, `/ragas/score`) |
 | `main.py` | `/`, `/health` | Liveness + dependency status |
 
 **Chat send path (`POST /threads/{id}/messages`):**
@@ -378,10 +379,10 @@ Generation can still hallucinate. Gate answers before the user trusts them.
 - Phoenix span attributes  
 
 ### COMPONENTS (offline)
-Ragas harness: `evaluation/eval_pipeline.py` (Faithfulness, Answer Relevance) against the live API — not in the hot path.
+Ragas evaluation via **`POST /evaluation/ragas/run`** and **`POST /evaluation/ragas/score`** (`routers/evaluation.py` + `evaluation/ragas_core.py`), plus CLI `python -m evaluation.eval_pipeline`. Faithfulness is the primary hallucination detector. Not on the live hot path (latency/cost).
 
 ### MAPPING
-`rag/generation/validation.py`, `evaluation/eval_pipeline.py`.
+`rag/generation/validation.py`, `routers/evaluation.py`, `evaluation/ragas_core.py`, `evaluation/eval_pipeline.py`.
 
 ---
 
@@ -410,7 +411,7 @@ Default \(k = 60\) (`HYBRID_RRF_K`). Implemented in `rag/retrieval/fusion.py`. M
 | Tracing | `instrumentation.py` — OpenInference LlamaIndex + Phoenix collector; **OTEL context is attached across `asyncio.to_thread`** so RAG spans nest under `llmops.chat` / `llmops.rag.query` (not fragmented roots) |
 | Health | `/health` includes DB, index, Phoenix status |
 | Retries | Exponential backoff on Gemini 429 / quota in `rag_engine._retry_with_backoff` |
-| Offline quality | `python -m evaluation.eval_pipeline` |
+| Offline quality | `POST /evaluation/ragas/run` or `python -m evaluation.eval_pipeline` |
 
 ---
 
@@ -432,7 +433,7 @@ Default \(k = 60\) (`HYBRID_RRF_K`). Implemented in `rag/retrieval/fusion.py`. M
 | 7 | Reranking | **Fully** | `rag/retrieval/reranker.py` |
 | 8 | Context Compression | **Fully** | `rag/generation/compression.py` |
 | 9 | Prompt Construction | **Fully** | `rag/generation/prompts.py`, `routers/threads.py` |
-| 10 | Validation & Guardrails | **Fully*** | `rag/generation/validation.py`; Ragas offline in `evaluation/` |
+| 10 | Validation & Guardrails | **Fully*** | `rag/generation/validation.py`; Ragas via `routers/evaluation.py` + `evaluation/` |
 
 \*Step 10 online path is heuristic (+ optional LLM judge). Ragas remains an offline eval harness by design (latency/cost), not a live per-request wrapper.
 

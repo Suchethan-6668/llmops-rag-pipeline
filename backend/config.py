@@ -165,6 +165,8 @@ class Settings(BaseSettings):
     validation_min_sentence_grounding: float = Field(
         default=0.25, alias="VALIDATION_MIN_SENTENCE_GROUNDING"
     )
+    # Ragas offline evaluation (API + CLI harness)
+    evaluation_enabled: bool = Field(default=True, alias="EVALUATION_ENABLED")
 
     @property
     def data_path(self) -> Path:

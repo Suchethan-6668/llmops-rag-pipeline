@@ -21,6 +21,7 @@ from backend.rate_limit import limiter
 from backend.rag_engine import get_rag_engine
 from backend.routers.account import router as account_router
 from backend.routers.documents import router as documents_router
+from backend.routers.evaluation import router as evaluation_router
 from backend.routers.threads import router as threads_router
 from backend.schemas.health import HealthResponse
 from backend.users import ensure_default_user
@@ -69,6 +70,7 @@ app.add_middleware(
 app.include_router(threads_router)
 app.include_router(documents_router)
 app.include_router(account_router)
+app.include_router(evaluation_router)
 
 
 @app.exception_handler(OperationalError)
