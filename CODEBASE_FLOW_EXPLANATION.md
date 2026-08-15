@@ -1607,7 +1607,7 @@ Lists all Python packages for the FastAPI backend:
 | PDF parsing | `pymupdf` |
 | Retrieval | `rank-bm25`, `flashrank` |
 | Tracing | `arize-phoenix`, `openinference-instrumentation-llama-index`, `opentelemetry-api` |
-| Evaluation | `ragas`, `langchain-google-genai`, `requests` |
+| Evaluation | `ragas` (<0.5), `langchain-community` (<0.4), `langchain-google-genai`, `requests` |
 | Config | `python-dotenv`, `pydantic-settings` |
 
 ### `alembic.ini` + `backend/db/migrations/`

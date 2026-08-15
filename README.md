@@ -321,6 +321,8 @@ OpenAPI docs: [http://localhost:8000/docs](http://localhost:8000/docs) → **eva
 
 Set `EVALUATION_ENABLED=false` to disable endpoints in production. Rate limits: `3/hour` (dataset run), `20/hour` (single score).
 
+`ragas` 0.4.3 still imports VertexAI from `langchain-community` at import time. Keep `langchain-community>=0.3,<0.4` (see `requirements.txt`) until Ragas ships a lazy import. Otherwise scoring fails with `No module named 'langchain_community.chat_models.vertexai'`.
+
 ### CLI
 
 In-process (default — uses RAG engine directly, no HTTP):
@@ -352,6 +354,6 @@ Upload a relevant document first. Reports are written to `evaluation/results/`.
 | Auth             | Supabase (JWT / JWKS)                         |
 | Frontend         | React, Vite, TanStack Query                   |
 | Tracing          | Arize Phoenix, OpenTelemetry                  |
-| Eval             | Ragas, langchain-google-genai                 |
+| Eval             | Ragas, langchain-community (<0.4), langchain-google-genai |
 
 

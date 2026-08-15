@@ -495,7 +495,7 @@ From `requirements.txt` (selected):
 | Sparse / rerank | `rank-bm25`, `flashrank` |
 | PDF | `pymupdf` |
 | Observability | `arize-phoenix`, OpenInference / OpenTelemetry |
-| Eval | `ragas`, `langchain-google-genai` |
+| Eval | `ragas` (<0.5), `langchain-community` (<0.4), `langchain-google-genai` |
 
 ---
 

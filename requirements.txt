@@ -25,7 +25,10 @@ openinference-instrumentation-llama-index>=0.1
 opentelemetry-api>=1.20
 
 # Evaluation (optional: python -m evaluation.eval_pipeline)
-ragas>=0.3
+# ragas 0.4.3 still imports VertexAI from langchain_community at import time.
+# langchain-community 0.4.x removed that module, so pin <0.4 until ragas ships a lazy import.
+ragas>=0.3,<0.5
+langchain-community>=0.3,<0.4
 langchain-google-genai>=2.0
 requests>=2.31
 
